@@ -698,6 +698,8 @@ struct NetInfoRequest {
 #[serde(rename_all = "PascalCase")]
 struct HostinfoRequest<'a> {
     hostname: &'a str,
+    #[serde(rename = "OS")]
+    os: &'static str,
     app: &'static str,
     #[serde(rename = "IPNVersion")]
     ipn_version: &'static str,
@@ -711,6 +713,7 @@ impl<'a> HostinfoRequest<'a> {
     fn new(node_key: &'a str, hostname: &'a str, preferred_derp: u16) -> Self {
         Self {
             hostname,
+            os: "BlueNordic",
             app: "bluenordic-embassy",
             ipn_version: "0.1.0",
             backend_log_id: node_key.strip_prefix("nodekey:").unwrap_or(node_key),
@@ -972,6 +975,7 @@ mod tests {
         assert!(text.contains("\"PreferredDERP\":12"));
         assert!(text.contains("\"Endpoints\":[]"));
         assert!(text.contains("\"DiscoKey\":\"discokey:2233\""));
+        assert!(text.contains("\"OS\":\"BlueNordic\""));
         assert!(!text.contains("Compress"));
     }
 
