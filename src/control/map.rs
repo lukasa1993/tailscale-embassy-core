@@ -68,7 +68,11 @@ pub enum MapError {
 /// Outcome of applying one authenticated map-stream message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MapEvent {
-    /// The message carried no map changes.
+    /// The message carried no retained routing or policy changes.
+    ///
+    /// Control messages that update only unsupported, non-routing metadata are
+    /// deliberately folded into this event. This prevents harmless endpoint
+    /// or presence churn from forcing an embedded router rebuild.
     KeepAlive {
         /// Optional proof-of-liveness callback requested by control.
         ping_url: Option<String<MAX_PING_URL_LEN>>,
@@ -324,6 +328,10 @@ pub fn apply_map_response(current: &mut ControlMap, json: &[u8]) -> Result<MapEv
         // without supplying a DERP map, reconnect for a complete map instead
         // of silently using a relay that is no longer authoritative.
         return Err(MapError::MissingDerp);
+    }
+
+    if candidate == *current {
+        return Ok(MapEvent::KeepAlive { ping_url });
     }
 
     *current = candidate;
@@ -1023,6 +1031,29 @@ mod tests {
             } => assert_eq!(url.as_str(), "https://controlplane.tailscale.com/ping/test"),
             _ => panic!("unexpected map event"),
         }
+        assert_eq!(map, before);
+    }
+
+    #[test]
+    fn ignored_metadata_update_is_not_a_routing_change() {
+        let mut initial: String<1024> = String::new();
+        use core::fmt::Write;
+        write!(
+            initial,
+            "{{\"Node\":{{\"Addresses\":[\"100.64.1.2/32\"],\"HomeDERP\":1}},\"DERPMap\":{{\"Regions\":{{\"1\":{{\"RegionID\":1,\"Nodes\":[{{\"HostName\":\"derp1.example\"}}]}}}}}}}}"
+        )
+        .unwrap();
+        let mut map = parse_map_response(initial.as_bytes()).unwrap();
+        let before = map.clone();
+
+        assert_eq!(
+            apply_map_response(
+                &mut map,
+                br#"{"PeersChangedPatch":[{"NodeID":99,"Endpoints":["192.0.2.1:41641"],"Online":true}]}"#,
+            )
+            .unwrap(),
+            MapEvent::KeepAlive { ping_url: None }
+        );
         assert_eq!(map, before);
     }
 

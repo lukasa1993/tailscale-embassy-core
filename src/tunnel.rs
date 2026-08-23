@@ -433,6 +433,8 @@ pub enum RouterInbound<'a> {
 pub enum RouterError {
     /// The map did not assign this node an IPv4 address.
     MissingLocalAddress,
+    /// A live map attempted to replace the address configured on the IP stack.
+    LocalAddressChanged,
     /// More peers were present than the configured static capacity.
     PeerCapacity,
     /// No peer owns an outbound packet's destination.
@@ -529,6 +531,20 @@ impl<const MAX: usize, const ACTIVE: usize> TailnetRouter<MAX, ACTIVE> {
             packet_filter: map.packet_filter.clone(),
             poll_cursor: 0,
         })
+    }
+
+    /// Rebuild routing and policy state from a newly authenticated map.
+    ///
+    /// Active WireGuard sessions are intentionally discarded so a node-key or
+    /// address change can never retain stale cryptographic state. The local IP
+    /// address must remain stable because the caller's IP stack is already
+    /// configured with it.
+    pub fn refreshed_from_map(&self, map: &ControlMap) -> Result<Self, RouterError> {
+        let refreshed = Self::from_map(&self.local_key, map)?;
+        if refreshed.local_address != self.local_address {
+            return Err(RouterError::LocalAddressChanged);
+        }
+        Ok(refreshed)
     }
 
     /// Assigned local tailnet IPv4 address.
@@ -710,7 +726,24 @@ impl<R: Rng> EntropySource for RngAdapter<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::parse_map_response;
     use crate::{RngError, Timestamp};
+
+    const ROUTER_NODE_A: &str =
+        "nodekey:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const ROUTER_NODE_B: &str =
+        "nodekey:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+
+    fn one_peer_map(local: &str, peer: &str, peer_address: &str) -> ControlMap {
+        let mut json: heapless::String<2048> = heapless::String::new();
+        use core::fmt::Write;
+        write!(
+            json,
+            "{{\"Node\":{{\"Addresses\":[\"{local}/32\"],\"HomeDERP\":1}},\"Peers\":[{{\"ID\":1,\"Key\":\"{peer}\",\"Addresses\":[\"{peer_address}/32\"]}}],\"DERPMap\":{{\"Regions\":{{\"1\":{{\"RegionID\":1,\"Nodes\":[{{\"HostName\":\"derp1.example\"}}]}}}}}}}}"
+        )
+        .unwrap();
+        parse_map_response(json.as_bytes()).unwrap()
+    }
 
     struct TestClock;
     impl Clock for TestClock {
@@ -956,5 +989,30 @@ mod tests {
             assert_eq!(router.peer_for_destination(address), Some(key));
             assert!(router.valid_source(key, address));
         }
+    }
+
+    #[test]
+    fn authenticated_refresh_replaces_routes_and_rejects_local_address_change() {
+        let local_key = NodePrivateKey::from_bytes([10u8; 32]);
+        let initial = one_peer_map("100.64.0.10", ROUTER_NODE_A, "100.64.0.11");
+        let router = TailnetRouter::<2>::from_map(&local_key, &initial).unwrap();
+
+        let changed = one_peer_map("100.64.0.10", ROUTER_NODE_B, "100.64.0.12");
+        let refreshed = router.refreshed_from_map(&changed).unwrap();
+        assert_eq!(
+            refreshed.peer_for_destination(Ipv4Addr::new(100, 64, 0, 12)),
+            Some(NodePublicKey::parse(ROUTER_NODE_B).unwrap())
+        );
+        assert_eq!(
+            refreshed.peer_for_destination(Ipv4Addr::new(100, 64, 0, 11)),
+            None
+        );
+        assert!(refreshed.active.is_empty());
+
+        let moved = one_peer_map("100.64.0.99", ROUTER_NODE_B, "100.64.0.12");
+        assert_eq!(
+            refreshed.refreshed_from_map(&moved).unwrap_err(),
+            RouterError::LocalAddressChanged
+        );
     }
 }
