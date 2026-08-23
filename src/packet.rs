@@ -1,4 +1,4 @@
-//! Strict, allocation-free IPv4/UDP packet construction and parsing.
+//! Strict, allocation-free IPv4 packet validation and UDP construction.
 
 use core::net::Ipv4Addr;
 
@@ -10,6 +10,12 @@ pub const UDP_HEADER_LEN: usize = 8;
 pub const ICMP_ECHO_HEADER_LEN: usize = 8;
 /// Combined IPv4 and UDP overhead.
 pub const IPV4_UDP_OVERHEAD: usize = IPV4_HEADER_LEN + UDP_HEADER_LEN;
+/// ICMPv4 protocol number.
+pub const IP_PROTOCOL_ICMP: u8 = 1;
+/// TCP protocol number.
+pub const IP_PROTOCOL_TCP: u8 = 6;
+/// UDP protocol number.
+pub const IP_PROTOCOL_UDP: u8 = 17;
 
 /// Packet construction or validation error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,10 +32,29 @@ pub enum PacketError {
     NotIcmp,
     /// The ICMPv4 message is not an echo request.
     UnsupportedIcmp,
+    /// The inner IPv4 protocol is outside the supported ICMP/TCP/UDP subset.
+    UnsupportedProtocol,
     /// An IPv4 or UDP checksum failed validation.
     Checksum,
     /// A source/destination address is not in Tailscale's CGNAT range.
     NotTailnetIpv4,
+}
+
+/// A validated borrowed IPv4 packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ipv4Packet<'a> {
+    /// IPv4 source.
+    pub source: Ipv4Addr,
+    /// IPv4 destination.
+    pub destination: Ipv4Addr,
+    /// IP protocol number.
+    pub protocol: u8,
+    /// Source port for TCP/UDP, otherwise zero.
+    pub source_port: u16,
+    /// Destination port for TCP/UDP, otherwise zero.
+    pub destination_port: u16,
+    /// Exact IPv4 datagram, without WireGuard padding.
+    pub bytes: &'a [u8],
 }
 
 /// A parsed borrowed UDP datagram.
@@ -96,7 +121,7 @@ pub fn encode_udp_ipv4<'a>(
     packet[2..4].copy_from_slice(&total_u16.to_be_bytes());
     packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment.
     packet[8] = 64;
-    packet[9] = 17;
+    packet[9] = IP_PROTOCOL_UDP;
     packet[12..16].copy_from_slice(&source.octets());
     packet[16..20].copy_from_slice(&destination.octets());
     let ip_checksum = checksum(&packet[..IPV4_HEADER_LEN]);
@@ -119,24 +144,24 @@ pub fn encode_udp_ipv4<'a>(
     Ok(packet)
 }
 
-/// Parse and authenticate structural IPv4/UDP checksums.
-pub fn parse_udp_ipv4(packet: &[u8]) -> Result<UdpPacket<'_>, PacketError> {
-    if packet.len() < IPV4_UDP_OVERHEAD {
+/// Parse one raw IPv4 packet and validate its supported transport checksum.
+///
+/// IPv4 options and fragments are rejected. TCP, UDP, and ICMPv4 are accepted;
+/// all other protocols fail closed before reaching the tailnet stack.
+pub fn parse_ipv4(packet: &[u8]) -> Result<Ipv4Packet<'_>, PacketError> {
+    if packet.len() < IPV4_HEADER_LEN {
         return Err(PacketError::Length);
     }
     if packet[0] != 0x45 {
         return Err(PacketError::UnsupportedIpHeader);
     }
     let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-    if total_len < IPV4_UDP_OVERHEAD || total_len > packet.len() {
+    if total_len < IPV4_HEADER_LEN || total_len > packet.len() {
         return Err(PacketError::Length);
     }
     let fragment = u16::from_be_bytes([packet[6], packet[7]]);
     if fragment & 0x3fff != 0 {
         return Err(PacketError::Fragmented);
-    }
-    if packet[9] != 17 {
-        return Err(PacketError::NotUdp);
     }
     if checksum(&packet[..IPV4_HEADER_LEN]) != 0 {
         return Err(PacketError::Checksum);
@@ -147,64 +172,100 @@ pub fn parse_udp_ipv4(packet: &[u8]) -> Result<UdpPacket<'_>, PacketError> {
     if !is_tailnet_ipv4(source) || !is_tailnet_ipv4(destination) {
         return Err(PacketError::NotTailnetIpv4);
     }
-    let udp = &packet[IPV4_HEADER_LEN..total_len];
-    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-    if udp_len < UDP_HEADER_LEN || udp_len != udp.len() {
-        return Err(PacketError::Length);
-    }
-    let advertised_checksum = u16::from_be_bytes([udp[6], udp[7]]);
-    if advertised_checksum != 0 && udp_checksum(source, destination, udp) != 0 {
-        return Err(PacketError::Checksum);
-    }
 
-    Ok(UdpPacket {
+    let bytes = &packet[..total_len];
+    let transport = &bytes[IPV4_HEADER_LEN..];
+    let (source_port, destination_port) = match packet[9] {
+        IP_PROTOCOL_TCP => {
+            if transport.len() < 20 {
+                return Err(PacketError::Length);
+            }
+            let header_len = usize::from(transport[12] >> 4) * 4;
+            if header_len < 20 || header_len > transport.len() {
+                return Err(PacketError::Length);
+            }
+            if transport_checksum(source, destination, IP_PROTOCOL_TCP, transport) != 0 {
+                return Err(PacketError::Checksum);
+            }
+            (
+                u16::from_be_bytes([transport[0], transport[1]]),
+                u16::from_be_bytes([transport[2], transport[3]]),
+            )
+        }
+        IP_PROTOCOL_UDP => {
+            if transport.len() < UDP_HEADER_LEN {
+                return Err(PacketError::Length);
+            }
+            let udp_len = u16::from_be_bytes([transport[4], transport[5]]) as usize;
+            if udp_len < UDP_HEADER_LEN || udp_len != transport.len() {
+                return Err(PacketError::Length);
+            }
+            let advertised_checksum = u16::from_be_bytes([transport[6], transport[7]]);
+            if advertised_checksum != 0
+                && transport_checksum(source, destination, IP_PROTOCOL_UDP, transport) != 0
+            {
+                return Err(PacketError::Checksum);
+            }
+            (
+                u16::from_be_bytes([transport[0], transport[1]]),
+                u16::from_be_bytes([transport[2], transport[3]]),
+            )
+        }
+        IP_PROTOCOL_ICMP => {
+            if transport.len() < 4 {
+                return Err(PacketError::Length);
+            }
+            if checksum(transport) != 0 {
+                return Err(PacketError::Checksum);
+            }
+            (0, 0)
+        }
+        _ => return Err(PacketError::UnsupportedProtocol),
+    };
+
+    Ok(Ipv4Packet {
         source,
         destination,
-        source_port: u16::from_be_bytes([udp[0], udp[1]]),
-        destination_port: u16::from_be_bytes([udp[2], udp[3]]),
+        protocol: packet[9],
+        source_port,
+        destination_port,
+        bytes,
+    })
+}
+
+/// Parse and authenticate structural IPv4/UDP checksums.
+pub fn parse_udp_ipv4(packet: &[u8]) -> Result<UdpPacket<'_>, PacketError> {
+    let ipv4 = parse_ipv4(packet)?;
+    if ipv4.protocol != IP_PROTOCOL_UDP {
+        return Err(PacketError::NotUdp);
+    }
+    let udp = &ipv4.bytes[IPV4_HEADER_LEN..];
+
+    Ok(UdpPacket {
+        source: ipv4.source,
+        destination: ipv4.destination,
+        source_port: ipv4.source_port,
+        destination_port: ipv4.destination_port,
         payload: &udp[UDP_HEADER_LEN..],
     })
 }
 
 /// Parse a strict, unfragmented Tailscale IPv4 ICMP echo request.
 pub fn parse_icmp_echo_request(packet: &[u8]) -> Result<IcmpEchoRequest<'_>, PacketError> {
-    let minimum = IPV4_HEADER_LEN + ICMP_ECHO_HEADER_LEN;
-    if packet.len() < minimum {
-        return Err(PacketError::Length);
-    }
-    if packet[0] != 0x45 {
-        return Err(PacketError::UnsupportedIpHeader);
-    }
-    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-    if total_len < minimum || total_len > packet.len() {
-        return Err(PacketError::Length);
-    }
-    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment & 0x3fff != 0 {
-        return Err(PacketError::Fragmented);
-    }
-    if packet[9] != 1 {
+    let ipv4 = parse_ipv4(packet)?;
+    if ipv4.protocol != IP_PROTOCOL_ICMP {
         return Err(PacketError::NotIcmp);
     }
-    if checksum(&packet[..IPV4_HEADER_LEN]) != 0 {
-        return Err(PacketError::Checksum);
+    let icmp = &ipv4.bytes[IPV4_HEADER_LEN..];
+    if icmp.len() < ICMP_ECHO_HEADER_LEN {
+        return Err(PacketError::Length);
     }
-
-    let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-    let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    if !is_tailnet_ipv4(source) || !is_tailnet_ipv4(destination) {
-        return Err(PacketError::NotTailnetIpv4);
-    }
-    let icmp = &packet[IPV4_HEADER_LEN..total_len];
     if icmp[0] != 8 || icmp[1] != 0 {
         return Err(PacketError::UnsupportedIcmp);
     }
-    if checksum(icmp) != 0 {
-        return Err(PacketError::Checksum);
-    }
     Ok(IcmpEchoRequest {
-        source,
-        destination,
+        source: ipv4.source,
+        destination: ipv4.destination,
         identifier: u16::from_be_bytes([icmp[4], icmp[5]]),
         sequence: u16::from_be_bytes([icmp[6], icmp[7]]),
         payload: &icmp[ICMP_ECHO_HEADER_LEN..],
@@ -234,15 +295,13 @@ pub fn encode_icmp_echo_reply<'a>(
     packet[2..4].copy_from_slice(&total_u16.to_be_bytes());
     packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     packet[8] = 64;
-    packet[9] = 1;
+    packet[9] = IP_PROTOCOL_ICMP;
     packet[12..16].copy_from_slice(&request.destination.octets());
     packet[16..20].copy_from_slice(&request.source.octets());
     let ip_checksum = checksum(&packet[..IPV4_HEADER_LEN]);
     packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     let icmp = &mut packet[IPV4_HEADER_LEN..];
-    icmp[0] = 0;
-    icmp[1] = 0;
     icmp[4..6].copy_from_slice(&request.identifier.to_be_bytes());
     icmp[6..8].copy_from_slice(&request.sequence.to_be_bytes());
     icmp[ICMP_ECHO_HEADER_LEN..].copy_from_slice(request.payload);
@@ -256,12 +315,21 @@ fn checksum(data: &[u8]) -> u16 {
 }
 
 fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, udp: &[u8]) -> u16 {
+    transport_checksum(source, destination, IP_PROTOCOL_UDP, udp)
+}
+
+fn transport_checksum(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    protocol: u8,
+    transport: &[u8],
+) -> u16 {
     let mut sum = 0u32;
     sum = add_bytes(sum, &source.octets());
     sum = add_bytes(sum, &destination.octets());
-    sum = sum.wrapping_add(17);
-    sum = sum.wrapping_add(udp.len() as u32);
-    finalize_sum(add_bytes(sum, udp))
+    sum = sum.wrapping_add(u32::from(protocol));
+    sum = sum.wrapping_add(transport.len() as u32);
+    finalize_sum(add_bytes(sum, transport))
 }
 
 fn add_bytes(mut sum: u32, bytes: &[u8]) -> u32 {
@@ -342,7 +410,6 @@ mod tests {
         .unwrap();
         let length = reply.len();
 
-        // Turn the encoded peer-to-local reply into a peer-to-local request.
         storage[IPV4_HEADER_LEN] = 8;
         storage[IPV4_HEADER_LEN + 2..IPV4_HEADER_LEN + 4].fill(0);
         let checksum_value = checksum(&storage[IPV4_HEADER_LEN..length]);
@@ -357,7 +424,7 @@ mod tests {
 
         let mut response = [0u8; 128];
         let response = encode_icmp_echo_reply(request, &mut response).unwrap();
-        assert_eq!(response[9], 1);
+        assert_eq!(response[9], IP_PROTOCOL_ICMP);
         assert_eq!(response[IPV4_HEADER_LEN], 0);
         assert_eq!(checksum(&response[..IPV4_HEADER_LEN]), 0);
         assert_eq!(checksum(&response[IPV4_HEADER_LEN..]), 0);

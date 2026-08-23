@@ -6,13 +6,15 @@ use serde::Serialize;
 
 use crate::control::h2::{CLIENT_PREFACE, H2_FRAME_HEADER_LEN, H2FrameHeader};
 use crate::control::{
-    CONTROL_INIT_BASE64_LEN, ControlHandshake, ControlMap, ControlNoiseIo, H2Error, MapError,
-    MapEvent, NoiseError, Registration, apply_map_response, encode_request_headers,
-    parse_control_key, parse_map_response, parse_registration_response,
+    CONTROL_INIT_BASE64_LEN, ControlHandshake, ControlMap, ControlNoiseBuffers, ControlNoiseIo,
+    H2Error, MapError, MapEvent, NoiseError, OwnedControlNoiseBuffers, Registration,
+    apply_map_response, encode_request_headers, parse_control_key, parse_map_response,
+    parse_registration_response,
 };
 use crate::traits::{tls_read_exact, tls_write_all};
 use crate::{
-    CAPABILITY_VERSION, DiscoPrivateKey, Endpoint, KeySet, Rng, TlsTransport, TransportError,
+    CAPABILITY_VERSION, DiscoPrivateKey, Endpoint, KeySet, MachinePublicKey, Rng, TlsTransport,
+    TransportError,
 };
 
 /// Minimum scratch space for HTTP headers, request JSON, and HPACK blocks.
@@ -20,6 +22,62 @@ pub const MIN_HTTP_SCRATCH: usize = 2048;
 const CONTROL_PROLOGUE_PREFIX: &[u8] = b"Tailscale Control Protocol v";
 const CHALLENGE_MAGIC: [u8; 5] = [0xff, 0xff, 0xff, b'T', b'S'];
 const MAX_CHALLENGE: usize = 1024;
+
+/// Fetch and parse the control-plane Noise public key over verified TLS.
+///
+/// This phase is separate so constrained callers can drop its TLS client
+/// before constructing the long-lived control TLS client. [`ControlClient::connect`]
+/// remains the convenient combined workflow.
+pub async fn fetch_control_key<K: TlsTransport>(
+    mut transport: K,
+    endpoint: Endpoint,
+    hostname: &str,
+    scratch: &mut [u8],
+) -> Result<MachinePublicKey, ControlError> {
+    let control_key = read_control_key(&mut transport, endpoint, hostname, scratch).await?;
+    transport.close().await?;
+    Ok(control_key)
+}
+
+/// Fetch the authenticated control key and then abort the one-shot transport.
+///
+/// The complete length-delimited HTTP response is read before this returns, so
+/// a constrained caller may discard the connection instead of carrying the
+/// much larger consuming TLS close future. This does not weaken certificate,
+/// hostname, response framing, or control-key validation.
+pub async fn fetch_control_key_and_abort<K: TlsTransport>(
+    mut transport: K,
+    endpoint: Endpoint,
+    hostname: &str,
+    scratch: &mut [u8],
+) -> Result<MachinePublicKey, ControlError> {
+    read_control_key(&mut transport, endpoint, hostname, scratch).await
+}
+
+async fn read_control_key<K: TlsTransport>(
+    transport: &mut K,
+    endpoint: Endpoint,
+    hostname: &str,
+    scratch: &mut [u8],
+) -> Result<MachinePublicKey, ControlError> {
+    if scratch.len() < MIN_HTTP_SCRATCH || !valid_hostname(hostname) {
+        return Err(ControlError::Configuration);
+    }
+    transport.connect_verified(endpoint, hostname).await?;
+    let request_len = build_key_request(hostname, CAPABILITY_VERSION, scratch)?;
+    tls_write_all(transport, &scratch[..request_len]).await?;
+    let header_len = read_http1_headers(transport, scratch).await?;
+    if status_code(&scratch[..header_len])? != 200 {
+        return Err(ControlError::Http1);
+    }
+    let content_len = content_length(&scratch[..header_len])?;
+    if content_len > scratch.len() {
+        return Err(ControlError::BufferTooSmall);
+    }
+    tls_read_exact(transport, &mut scratch[..content_len]).await?;
+    let control_key = parse_control_key(&scratch[..content_len])?;
+    Ok(control_key)
+}
 
 /// Resolved and authenticated control endpoint configuration.
 #[derive(Clone, Copy, Debug)]
@@ -30,8 +88,6 @@ pub struct ControlConfig<'a> {
     pub endpoint: Endpoint,
     /// Bounded device hostname sent to control.
     pub device_hostname: &'a str,
-    /// Whether control should register an ephemeral node.
-    pub ephemeral: bool,
     /// Process-ephemeral discovery key advertised for DERP disco messages.
     pub disco_key: &'a DiscoPrivateKey,
 }
@@ -41,6 +97,13 @@ pub struct ControlConfig<'a> {
 pub enum ControlError {
     /// Caller scratch/body buffer is too small.
     BufferTooSmall,
+    /// A length-prefixed map body does not fit the caller's buffer.
+    MapBodyTooLarge {
+        /// Authenticated map-body length advertised by the control stream.
+        required: usize,
+        /// Bytes available in the caller's map buffer.
+        available: usize,
+    },
     /// Hostname or request field cannot be encoded safely.
     Configuration,
     /// Verified TLS transport failed.
@@ -82,8 +145,8 @@ impl From<MapError> for ControlError {
 }
 
 /// Long-lived authenticated control connection.
-pub struct ControlClient<T> {
-    io: ControlNoiseIo<T>,
+pub struct ControlClient<T, B = OwnedControlNoiseBuffers> {
+    io: ControlNoiseIo<T, B>,
     authority: heapless::String<64>,
     device_hostname: heapless::String<64>,
     node_key_text: [u8; 72],
@@ -104,16 +167,58 @@ pub struct ControlClient<T> {
     data_end_stream: bool,
 }
 
-impl<T: TlsTransport> ControlClient<T> {
+impl<T: TlsTransport> ControlClient<T, OwnedControlNoiseBuffers> {
     /// Fetch the control key over verified TLS, perform TS2021 Noise IK, and
     /// initialize a bounded HTTP/2 connection.
     pub async fn connect<K: TlsTransport>(
-        mut key_transport: K,
-        mut transport: T,
+        key_transport: K,
+        transport: T,
         config: ControlConfig<'_>,
         keys: &KeySet,
         rng: &mut impl Rng,
         scratch: &mut [u8],
+    ) -> Result<Self, ControlError> {
+        let control_key =
+            fetch_control_key(key_transport, config.endpoint, config.hostname, scratch).await?;
+        Self::connect_with_key(transport, config, keys, control_key, rng, scratch).await
+    }
+
+    /// Perform TS2021 Noise IK using an authenticated key fetched by
+    /// [`fetch_control_key`], then initialize the bounded HTTP/2 connection.
+    pub async fn connect_with_key(
+        transport: T,
+        config: ControlConfig<'_>,
+        keys: &KeySet,
+        control_key: MachinePublicKey,
+        rng: &mut impl Rng,
+        scratch: &mut [u8],
+    ) -> Result<Self, ControlError> {
+        Self::connect_with_key_and_buffers(
+            transport,
+            config,
+            keys,
+            control_key,
+            rng,
+            scratch,
+            OwnedControlNoiseBuffers::default(),
+        )
+        .await
+    }
+}
+
+impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
+    /// Perform TS2021 Noise IK using caller-selected record storage.
+    ///
+    /// Embedded callers can provide borrowed static buffers so the large
+    /// records are not moved through async future state or poll results.
+    pub async fn connect_with_key_and_buffers(
+        mut transport: T,
+        config: ControlConfig<'_>,
+        keys: &KeySet,
+        control_key: MachinePublicKey,
+        rng: &mut impl Rng,
+        scratch: &mut [u8],
+        buffers: B,
     ) -> Result<Self, ControlError> {
         if scratch.len() < MIN_HTTP_SCRATCH
             || !valid_hostname(config.hostname)
@@ -121,23 +226,6 @@ impl<T: TlsTransport> ControlClient<T> {
         {
             return Err(ControlError::Configuration);
         }
-
-        key_transport
-            .connect_verified(config.endpoint, config.hostname)
-            .await?;
-        let key_request_len = build_key_request(config.hostname, CAPABILITY_VERSION, scratch)?;
-        tls_write_all(&mut key_transport, &scratch[..key_request_len]).await?;
-        let header_len = read_http1_headers(&mut key_transport, scratch).await?;
-        if status_code(&scratch[..header_len])? != 200 {
-            return Err(ControlError::Http1);
-        }
-        let content_len = content_length(&scratch[..header_len])?;
-        if content_len > scratch.len() {
-            return Err(ControlError::BufferTooSmall);
-        }
-        tls_read_exact(&mut key_transport, &mut scratch[..content_len]).await?;
-        let control_key = parse_control_key(&scratch[..content_len])?;
-        key_transport.close().await?;
 
         transport
             .connect_verified(config.endpoint, config.hostname)
@@ -158,7 +246,7 @@ impl<T: TlsTransport> ControlClient<T> {
         let mut response = [0u8; 51];
         tls_read_exact(&mut transport, &mut response).await?;
         let session = handshake.finish(&keys.machine, &mut response)?;
-        let io = ControlNoiseIo::new(transport, session);
+        let io = ControlNoiseIo::new(transport, session, buffers);
 
         let authority =
             heapless::String::try_from(config.hostname).map_err(|_| ControlError::Configuration)?;
@@ -340,7 +428,13 @@ impl<T: TlsTransport> ControlClient<T> {
             .expect("canonical disco key is ASCII")
     }
 
-    async fn read_map_json(&mut self, json: &mut [u8]) -> Result<usize, ControlError> {
+    /// Read one complete length-prefixed JSON message from the active map
+    /// stream without parsing it.
+    ///
+    /// Constrained targets can use this boundary to parse into static storage
+    /// outside the async poll frame. [`Self::next_map`] and
+    /// [`Self::next_map_update`] remain the convenient combined operations.
+    pub async fn read_map_json(&mut self, json: &mut [u8]) -> Result<usize, ControlError> {
         let stream = self.map_stream_id.ok_or(ControlError::Configuration)?;
         if !self.map_headers_seen {
             self.await_headers(stream).await?;
@@ -349,8 +443,14 @@ impl<T: TlsTransport> ControlClient<T> {
         let mut length = [0u8; 4];
         self.read_stream_exact(stream, &mut length).await?;
         let length = u32::from_le_bytes(length) as usize;
-        if length == 0 || length > json.len() {
+        if length == 0 {
             return Err(ControlError::BufferTooSmall);
+        }
+        if length > json.len() {
+            return Err(ControlError::MapBodyTooLarge {
+                required: length,
+                available: json.len(),
+            });
         }
         self.read_stream_exact(stream, &mut json[..length]).await?;
         Ok(length)

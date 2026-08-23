@@ -2,14 +2,18 @@
 
 use core::net::Ipv4Addr;
 
-use heapless::{String, Vec, index_map::FnvIndexMap};
-use serde::Deserialize;
+use heapless::{String, Vec};
+use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::packet::is_tailnet_ipv4;
 use crate::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
 /// Maximum peer records retained from a control map.
-pub const MAX_PEERS: usize = 16;
+///
+/// The bounded embedded profile retains 24 authenticated routes without
+/// growing the separate two-entry WireGuard session cache.
+pub const MAX_PEERS: usize = 24;
 /// Maximum Tailscale addresses retained per peer.
 pub const MAX_PEER_ADDRESSES: usize = 4;
 /// Maximum public DERP regions accepted in a response.
@@ -21,19 +25,32 @@ pub const MAX_PING_URL_LEN: usize = 256;
 /// Maximum stable peer identifier retained from control.
 pub const MAX_STABLE_ID_LEN: usize = 64;
 /// Maximum legacy packet-filter rules retained from a control response.
-pub const MAX_FILTER_RULES: usize = 32;
+///
+/// This profile favors a few broad ACL rules. Four rules avoid duplicating
+/// large per-rule source/destination arrays in both the map and router.
+pub const MAX_FILTER_RULES: usize = 4;
 /// Maximum IPv4 source ranges retained per packet-filter rule.
-pub const MAX_FILTER_SOURCES: usize = 16;
+///
+/// Broad ACL grants expand peer identities into individual address ranges.
+/// Match the route bound so an ACL expanded to one source per routed peer fits
+/// without weakening fail-closed policy enforcement.
+pub const MAX_FILTER_SOURCES: usize = 24;
 /// Maximum destination address/port entries retained per packet-filter rule.
-pub const MAX_FILTER_DESTINATIONS: usize = 16;
+pub const MAX_FILTER_DESTINATIONS: usize = 8;
 /// Maximum explicit IP protocols retained per packet-filter rule.
 pub const MAX_FILTER_PROTOCOLS: usize = 8;
 
 /// Control JSON or capacity failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MapError {
-    /// JSON was malformed or contained a collection above a fixed capacity.
+    /// JSON was malformed.
     Json,
+    /// A JSON value had a different type than the control schema requires.
+    JsonType,
+    /// A JSON value ended before the authenticated frame was complete.
+    JsonTruncated,
+    /// A control collection exceeded its fixed retained capacity.
+    Capacity,
     /// A key used the wrong prefix, length, or hexadecimal encoding.
     Key,
     /// An address or prefix was malformed or outside `100.64.0.0/10`.
@@ -206,7 +223,7 @@ impl ControlMap {
 /// Parse the authenticated `/key` response.
 pub fn parse_control_key(json: &[u8]) -> Result<MachinePublicKey, MapError> {
     let (raw, used) =
-        serde_json_core::from_slice::<RawControlKeys<'_>>(json).map_err(|_| MapError::Json)?;
+        serde_json_core::from_slice::<RawControlKeys<'_>>(json).map_err(classify_json_error)?;
     if !json[used..].iter().all(u8::is_ascii_whitespace) {
         return Err(MapError::Json);
     }
@@ -216,7 +233,7 @@ pub fn parse_control_key(json: &[u8]) -> Result<MachinePublicKey, MapError> {
 /// Parse the bounded result of `/machine/register`.
 pub fn parse_registration_response(json: &[u8]) -> Result<Registration, MapError> {
     let (raw, used) =
-        serde_json_core::from_slice::<RawRegistration<'_>>(json).map_err(|_| MapError::Json)?;
+        serde_json_core::from_slice::<RawRegistration<'_>>(json).map_err(classify_json_error)?;
     if !json[used..].iter().all(u8::is_ascii_whitespace) {
         return Err(MapError::Json);
     }
@@ -369,11 +386,26 @@ fn apply_peer_deltas(
 
 fn decode_raw_map(json: &[u8]) -> Result<RawMap<'_>, MapError> {
     let (raw, used) =
-        serde_json_core::from_slice::<RawMap<'_>>(json).map_err(|_| MapError::Json)?;
+        serde_json_core::from_slice::<RawMap<'_>>(json).map_err(classify_json_error)?;
     if !json[used..].iter().all(u8::is_ascii_whitespace) {
         return Err(MapError::Json);
     }
     Ok(raw)
+}
+
+fn classify_json_error(error: serde_json_core::de::Error) -> MapError {
+    use serde_json_core::de::Error;
+
+    match error {
+        Error::CustomError => MapError::Capacity,
+        Error::InvalidType => MapError::JsonType,
+        Error::EofWhileParsingList
+        | Error::EofWhileParsingObject
+        | Error::EofWhileParsingString
+        | Error::EofWhileParsingNumber
+        | Error::EofWhileParsingValue => MapError::JsonTruncated,
+        _ => MapError::Json,
+    }
 }
 
 fn collect_peers(raw_peers: Vec<RawPeer<'_>, MAX_PEERS>) -> Result<Vec<Peer, MAX_PEERS>, MapError> {
@@ -445,9 +477,9 @@ fn select_derp(
     };
 
     if home_region != 0 {
-        for (_, region) in &derp_map.regions {
+        for region in &derp_map.regions.0 {
             if region.region_id == home_region {
-                for node in &region.nodes {
+                if let Some(node) = &region.nodes.0 {
                     if let Some(node) = parse_derp_node(region.region_id, node)? {
                         return Ok(Some(node));
                     }
@@ -456,8 +488,8 @@ fn select_derp(
         }
     }
 
-    for (_, region) in &derp_map.regions {
-        for node in &region.nodes {
+    for region in &derp_map.regions.0 {
+        if let Some(node) = &region.nodes.0 {
             if let Some(node) = parse_derp_node(region.region_id, node)? {
                 return Ok(Some(node));
             }
@@ -470,13 +502,7 @@ fn parse_derp_node(
     fallback_region: u16,
     node: &RawDerpNode<'_>,
 ) -> Result<Option<DerpNode>, MapError> {
-    if node.stun_only
-        || node.insecure_for_tests
-        || node.force_http
-        || node.hostname.is_empty()
-        || node.derp_port < 0
-        || node.derp_port > i32::from(u16::MAX)
-    {
+    if !potentially_usable_derp_node(node) {
         return Ok(None);
     }
     Ok(Some(DerpNode {
@@ -499,13 +525,22 @@ fn parse_derp_node(
     }))
 }
 
+fn potentially_usable_derp_node(node: &RawDerpNode<'_>) -> bool {
+    !node.stun_only
+        && !node.insecure_for_tests
+        && !node.force_http
+        && !node.hostname.is_empty()
+        && node.derp_port >= 0
+        && node.derp_port <= i32::from(u16::MAX)
+}
+
 fn parse_packet_filter(
     raw_rules: Vec<RawFilterRule<'_>, MAX_FILTER_RULES>,
 ) -> Result<PacketFilter, MapError> {
     let mut rules = Vec::new();
     for raw in raw_rules {
         let mut sources = Vec::new();
-        for source in raw.source_ips {
+        for source in raw.source_ips.0 {
             if let Some(range) = parse_ipv4_range(source)? {
                 sources.push(range).map_err(|_| MapError::Json)?;
             }
@@ -661,7 +696,7 @@ struct RawMap<'a> {
 #[serde(default)]
 struct RawFilterRule<'a> {
     #[serde(rename = "SrcIPs", borrow)]
-    source_ips: Vec<&'a str, MAX_FILTER_SOURCES>,
+    source_ips: RawFilterSources<'a>,
     #[serde(rename = "DstPorts", borrow)]
     destination_ports: Vec<RawNetPortRange<'a>, MAX_FILTER_DESTINATIONS>,
     #[serde(rename = "IPProto")]
@@ -691,6 +726,48 @@ struct RawPortRange {
 struct RawPingRequest<'a> {
     #[serde(rename = "URL", borrow)]
     url: &'a str,
+}
+
+#[derive(Default)]
+struct RawFilterSources<'a>(Vec<&'a str, MAX_FILTER_SOURCES>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawFilterSources<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SourcesVisitor<'a>(core::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for SourcesVisitor<'a> {
+            type Value = RawFilterSources<'a>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a bounded IPv4 packet-filter source list")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut sources = Vec::new();
+                while let Some(source) = sequence.next_element::<&'de str>()? {
+                    // Capability sources require state this IPv4-only client
+                    // does not claim, and IPv6 can never match its data path.
+                    // Discard both while streaming so they do not consume the
+                    // bounded storage reserved for enforceable IPv4 ranges.
+                    if source.starts_with("cap:") || source.contains(':') {
+                        continue;
+                    }
+                    sources
+                        .push(source)
+                        .map_err(|_| A::Error::custom("too many IPv4 filter sources"))?;
+                }
+                Ok(RawFilterSources(sources))
+            }
+        }
+
+        deserializer.deserialize_seq(SourcesVisitor(core::marker::PhantomData))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -734,7 +811,7 @@ struct RawPeerChange<'a> {
 #[serde(default)]
 struct RawDerpMap<'a> {
     #[serde(rename = "Regions", borrow)]
-    regions: FnvIndexMap<String<4>, RawDerpRegion<'a>, MAX_DERP_REGIONS>,
+    regions: RawDerpRegions<'a>,
 }
 
 #[derive(Default, Deserialize)]
@@ -743,7 +820,7 @@ struct RawDerpRegion<'a> {
     #[serde(rename = "RegionID")]
     region_id: u16,
     #[serde(rename = "Nodes", borrow)]
-    nodes: Vec<RawDerpNode<'a>, MAX_DERP_NODES_PER_REGION>,
+    nodes: FirstUsableDerpNode<'a>,
 }
 
 #[derive(Default, Deserialize)]
@@ -763,6 +840,82 @@ struct RawDerpNode<'a> {
     insecure_for_tests: bool,
     #[serde(rename = "ForceHTTP")]
     force_http: bool,
+}
+
+#[derive(Default)]
+struct RawDerpRegions<'a>(Vec<RawDerpRegion<'a>, MAX_DERP_REGIONS>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawDerpRegions<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RegionsVisitor<'a>(core::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for RegionsVisitor<'a> {
+            type Value = RawDerpRegions<'a>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a bounded DERP region map")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut regions = Vec::new();
+                while map.next_key::<IgnoredAny>()?.is_some() {
+                    let region = map.next_value::<RawDerpRegion<'a>>()?;
+                    regions
+                        .push(region)
+                        .map_err(|_| A::Error::custom("too many DERP regions"))?;
+                }
+                Ok(RawDerpRegions(regions))
+            }
+        }
+
+        deserializer.deserialize_map(RegionsVisitor(core::marker::PhantomData))
+    }
+}
+
+#[derive(Default)]
+struct FirstUsableDerpNode<'a>(Option<RawDerpNode<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for FirstUsableDerpNode<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct NodesVisitor<'a>(core::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for NodesVisitor<'a> {
+            type Value = FirstUsableDerpNode<'a>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a DERP node list")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut selected = None;
+                let mut count = 0usize;
+                while let Some(node) = sequence.next_element::<RawDerpNode<'a>>()? {
+                    count += 1;
+                    if count > MAX_DERP_NODES_PER_REGION {
+                        return Err(A::Error::custom("too many DERP nodes in region"));
+                    }
+                    if selected.is_none() && potentially_usable_derp_node(&node) {
+                        selected = Some(node);
+                    }
+                }
+                Ok(FirstUsableDerpNode(selected))
+            }
+        }
+
+        deserializer.deserialize_seq(NodesVisitor(core::marker::PhantomData))
+    }
 }
 
 #[cfg(test)]
@@ -939,5 +1092,42 @@ mod tests {
             Err(MapError::Address)
         );
         assert_eq!(map, before);
+    }
+
+    #[test]
+    fn ipv6_filter_sources_do_not_consume_ipv4_capacity() {
+        use core::fmt::Write;
+
+        let mut json: String<4096> = String::new();
+        json.push_str(r#"{"Node":{"Addresses":["100.64.1.2/32"]},"PacketFilter":[{"SrcIPs":["#)
+            .unwrap();
+        for index in 0..12 {
+            if index != 0 {
+                json.push(',').unwrap();
+            }
+            write!(json, "\"fd7a:115c:a1e0::{index}/128\"").unwrap();
+        }
+        for index in 0..12 {
+            json.push(',').unwrap();
+            write!(json, "\"100.64.{index}.0/24\"").unwrap();
+        }
+        json.push_str(
+            r#"],"DstPorts":[{"IP":"100.64.1.2/32","Ports":{"First":80,"Last":80}}],"IPProto":[6]}],"DERPMap":{"Regions":{"1":{"RegionID":1,"Nodes":[{"HostName":"derp1.example"}]}}}}"#,
+        )
+        .unwrap();
+
+        let map = parse_map_response(json.as_bytes()).unwrap();
+        assert!(map.packet_filter.allows(
+            Ipv4Addr::new(100, 64, 11, 42),
+            Ipv4Addr::new(100, 64, 1, 2),
+            6,
+            80
+        ));
+        assert!(!map.packet_filter.allows(
+            Ipv4Addr::new(100, 80, 0, 1),
+            Ipv4Addr::new(100, 64, 1, 2),
+            6,
+            80
+        ));
     }
 }

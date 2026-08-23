@@ -187,6 +187,8 @@ pub struct DerpClient<'a, T> {
     transport: T,
     session: DerpSession,
     frame_buffer: &'a mut [u8],
+    frame_read: usize,
+    frame_total: Option<usize>,
 }
 
 impl<'a, T: TlsTransport> DerpClient<'a, T> {
@@ -217,6 +219,8 @@ impl<'a, T: TlsTransport> DerpClient<'a, T> {
             transport,
             session: DerpSession::new(node),
             frame_buffer,
+            frame_read: 0,
+            frame_total: None,
         };
         let greeting_len = client.read_next_frame().await?;
         client
@@ -340,28 +344,49 @@ impl<'a, T: TlsTransport> DerpClient<'a, T> {
     }
 
     async fn read_next_frame(&mut self) -> Result<usize, DerpError> {
-        tls_read_exact(
-            &mut self.transport,
-            &mut self.frame_buffer[..FRAME_HEADER_LEN],
-        )
-        .await?;
-        let body_len = u32::from_be_bytes([
-            self.frame_buffer[1],
-            self.frame_buffer[2],
-            self.frame_buffer[3],
-            self.frame_buffer[4],
-        ]) as usize;
-        let total = FRAME_HEADER_LEN
-            .checked_add(body_len)
-            .ok_or(DerpError::Length)?;
-        if total > self.frame_buffer.len() || body_len > MAX_DERP_PACKET + 64 {
-            return Err(DerpError::Length);
+        while self.frame_read < FRAME_HEADER_LEN {
+            let read = self
+                .transport
+                .read(&mut self.frame_buffer[self.frame_read..FRAME_HEADER_LEN])
+                .await?;
+            if read == 0 || self.frame_read + read > FRAME_HEADER_LEN {
+                return Err(DerpError::Transport(TransportError::Read));
+            }
+            self.frame_read += read;
         }
-        tls_read_exact(
-            &mut self.transport,
-            &mut self.frame_buffer[FRAME_HEADER_LEN..total],
-        )
-        .await?;
+
+        let total = match self.frame_total {
+            Some(total) => total,
+            None => {
+                let body_len = u32::from_be_bytes([
+                    self.frame_buffer[1],
+                    self.frame_buffer[2],
+                    self.frame_buffer[3],
+                    self.frame_buffer[4],
+                ]) as usize;
+                let total = FRAME_HEADER_LEN
+                    .checked_add(body_len)
+                    .ok_or(DerpError::Length)?;
+                if total > self.frame_buffer.len() || body_len > MAX_DERP_PACKET + 64 {
+                    return Err(DerpError::Length);
+                }
+                self.frame_total = Some(total);
+                total
+            }
+        };
+
+        while self.frame_read < total {
+            let read = self
+                .transport
+                .read(&mut self.frame_buffer[self.frame_read..total])
+                .await?;
+            if read == 0 || self.frame_read + read > total {
+                return Err(DerpError::Transport(TransportError::Read));
+            }
+            self.frame_read += read;
+        }
+        self.frame_read = 0;
+        self.frame_total = None;
         Ok(total)
     }
 }
@@ -644,7 +669,7 @@ mod tests {
     use super::*;
     use crate::RngError;
     use std::future::Future;
-    use std::task::Poll;
+    use std::task::{Context, Poll};
     use std::vec::Vec;
 
     struct TestRng(u8);
@@ -700,6 +725,52 @@ mod tests {
         }
     }
 
+    struct YieldingTls {
+        input: Vec<u8>,
+        cursor: usize,
+        yield_next: bool,
+    }
+
+    impl TlsTransport for YieldingTls {
+        async fn connect_verified(
+            &mut self,
+            _endpoint: Endpoint,
+            _server_name: &str,
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        async fn read(&mut self, out: &mut [u8]) -> Result<usize, TransportError> {
+            std::future::poll_fn(|context| {
+                if self.yield_next {
+                    self.yield_next = false;
+                    context.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.yield_next = true;
+                let count = 2
+                    .min(out.len())
+                    .min(self.input.len().saturating_sub(self.cursor));
+                out[..count].copy_from_slice(&self.input[self.cursor..self.cursor + count]);
+                self.cursor += count;
+                Poll::Ready(Ok(count))
+            })
+            .await
+        }
+
+        async fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+            Ok(data.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
     fn block_on<F: Future>(future: F) -> F::Output {
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
@@ -727,6 +798,50 @@ mod tests {
         assert_eq!(frame.frame_type, FrameType::SendPacket);
         assert_eq!(&frame.payload[..32], peer.as_bytes());
         assert_eq!(&frame.payload[32..], b"wireguard");
+    }
+
+    #[test]
+    fn cancelled_receive_resumes_partial_frame() {
+        let peer = NodePublicKey::from_bytes([9u8; 32]);
+        let mut frame = [0u8; FRAME_HEADER_LEN + 32 + 4];
+        encode_header(FrameType::RecvPacket, 36, &mut frame).unwrap();
+        frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 32].copy_from_slice(peer.as_bytes());
+        frame[FRAME_HEADER_LEN + 32..].copy_from_slice(b"data");
+
+        let mut session = DerpSession::new(NodePrivateKey::from_bytes([7u8; 32]));
+        session.ready = true;
+        let mut frame_buffer = [0u8; 128];
+        let mut client = DerpClient {
+            transport: YieldingTls {
+                input: frame.to_vec(),
+                cursor: 0,
+                yield_next: false,
+            },
+            session,
+            frame_buffer: &mut frame_buffer,
+            frame_read: 0,
+            frame_total: None,
+        };
+        let mut output = [0u8; 16];
+
+        {
+            let mut receive = std::pin::pin!(client.receive(&mut output));
+            let waker = std::task::Waker::noop();
+            let mut context = Context::from_waker(waker);
+            assert!(matches!(receive.as_mut().poll(&mut context), Poll::Pending));
+        }
+        assert_eq!(client.frame_read, 2);
+
+        assert_eq!(
+            block_on(client.receive(&mut output)),
+            Ok(DerpIncoming::Packet {
+                source: peer,
+                len: 4,
+            })
+        );
+        assert_eq!(&output[..4], b"data");
+        assert_eq!(client.frame_read, 0);
+        assert_eq!(client.frame_total, None);
     }
 
     #[test]

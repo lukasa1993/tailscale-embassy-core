@@ -23,7 +23,7 @@ const RECORD_TAG_LEN: usize = 16;
 pub const MAX_MESSAGE_SIZE: usize = 4096;
 /// Largest cleartext carried by one record.
 pub const MAX_RECORD_PLAINTEXT: usize = MAX_MESSAGE_SIZE - CONTROL_HEADER_LEN - RECORD_TAG_LEN;
-const MAX_RECORD_BODY: usize = MAX_MESSAGE_SIZE - CONTROL_HEADER_LEN;
+pub const MAX_RECORD_BODY: usize = MAX_MESSAGE_SIZE - CONTROL_HEADER_LEN;
 
 /// Length of the binary control initiation message.
 pub const CONTROL_INIT_WIRE_LEN: usize = 2 + CONTROL_HEADER_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -167,29 +167,84 @@ impl ControlHandshake {
     }
 }
 
+/// Storage used for encrypted TS2021 records.
+pub trait ControlNoiseBuffers {
+    /// Mutable transmission record storage.
+    fn tx_wire(&mut self) -> &mut [u8; MAX_MESSAGE_SIZE];
+
+    /// Mutable reception record storage.
+    fn rx_wire(&mut self) -> &mut [u8; MAX_RECORD_BODY];
+}
+
+/// Owned record storage used by host-side and unconstrained callers.
+pub struct OwnedControlNoiseBuffers {
+    tx_wire: [u8; MAX_MESSAGE_SIZE],
+    rx_wire: [u8; MAX_RECORD_BODY],
+}
+
+impl Default for OwnedControlNoiseBuffers {
+    fn default() -> Self {
+        Self {
+            tx_wire: [0; MAX_MESSAGE_SIZE],
+            rx_wire: [0; MAX_RECORD_BODY],
+        }
+    }
+}
+
+impl ControlNoiseBuffers for OwnedControlNoiseBuffers {
+    fn tx_wire(&mut self) -> &mut [u8; MAX_MESSAGE_SIZE] {
+        &mut self.tx_wire
+    }
+
+    fn rx_wire(&mut self) -> &mut [u8; MAX_RECORD_BODY] {
+        &mut self.rx_wire
+    }
+}
+
+/// Borrowed record storage for targets that allocate large buffers statically.
+pub struct BorrowedControlNoiseBuffers<'a> {
+    tx_wire: &'a mut [u8; MAX_MESSAGE_SIZE],
+    rx_wire: &'a mut [u8; MAX_RECORD_BODY],
+}
+
+impl<'a> BorrowedControlNoiseBuffers<'a> {
+    /// Borrow caller-owned record buffers for the connection lifetime.
+    pub fn new(
+        tx_wire: &'a mut [u8; MAX_MESSAGE_SIZE],
+        rx_wire: &'a mut [u8; MAX_RECORD_BODY],
+    ) -> Self {
+        Self { tx_wire, rx_wire }
+    }
+}
+
+impl ControlNoiseBuffers for BorrowedControlNoiseBuffers<'_> {
+    fn tx_wire(&mut self) -> &mut [u8; MAX_MESSAGE_SIZE] {
+        self.tx_wire
+    }
+
+    fn rx_wire(&mut self) -> &mut [u8; MAX_RECORD_BODY] {
+        self.rx_wire
+    }
+}
+
 /// An authenticated TS2021 byte stream over a replaceable TLS transport.
-///
-/// The two 4096-byte record buffers are owned by the value, avoiding large
-/// temporary futures or allocator use.
-pub struct ControlNoiseIo<T> {
+pub struct ControlNoiseIo<T, B = OwnedControlNoiseBuffers> {
     transport: T,
     tx: RecordCipher,
     rx: RecordCipher,
-    tx_wire: [u8; MAX_MESSAGE_SIZE],
-    rx_wire: [u8; MAX_RECORD_BODY],
+    buffers: B,
     rx_start: usize,
     rx_end: usize,
 }
 
-impl<T: TlsTransport> ControlNoiseIo<T> {
+impl<T: TlsTransport, B: ControlNoiseBuffers> ControlNoiseIo<T, B> {
     /// Wrap an already upgraded TLS connection with established session keys.
-    pub fn new(transport: T, session: NoiseSession) -> Self {
+    pub fn new(transport: T, session: NoiseSession, buffers: B) -> Self {
         Self {
             transport,
             tx: RecordCipher::new(session.initiator_to_responder),
             rx: RecordCipher::new(session.responder_to_initiator),
-            tx_wire: [0; MAX_MESSAGE_SIZE],
-            rx_wire: [0; MAX_RECORD_BODY],
+            buffers,
             rx_start: 0,
             rx_end: 0,
         }
@@ -199,8 +254,10 @@ impl<T: TlsTransport> ControlNoiseIo<T> {
     pub async fn write_all(&mut self, mut cleartext: &[u8]) -> Result<(), NoiseError> {
         while !cleartext.is_empty() {
             let take = cleartext.len().min(MAX_RECORD_PLAINTEXT);
-            let len = self.tx.encrypt(&cleartext[..take], &mut self.tx_wire)?;
-            tls_write_all(&mut self.transport, &self.tx_wire[..len]).await?;
+            let len = self
+                .tx
+                .encrypt(&cleartext[..take], self.buffers.tx_wire())?;
+            tls_write_all(&mut self.transport, &self.buffers.tx_wire()[..len]).await?;
             cleartext = &cleartext[take..];
         }
         Ok(())
@@ -214,7 +271,8 @@ impl<T: TlsTransport> ControlNoiseIo<T> {
             }
             let available = self.rx_end - self.rx_start;
             let take = available.min(out.len());
-            out[..take].copy_from_slice(&self.rx_wire[self.rx_start..self.rx_start + take]);
+            out[..take]
+                .copy_from_slice(&self.buffers.rx_wire()[self.rx_start..self.rx_start + take]);
             self.rx_start += take;
             out = &mut out[take..];
         }
@@ -241,8 +299,8 @@ impl<T: TlsTransport> ControlNoiseIo<T> {
         if !(RECORD_TAG_LEN..=MAX_RECORD_BODY).contains(&body_len) {
             return Err(NoiseError::Record);
         }
-        tls_read_exact(&mut self.transport, &mut self.rx_wire[..body_len]).await?;
-        let clear_len = self.rx.decrypt(&mut self.rx_wire[..body_len])?;
+        tls_read_exact(&mut self.transport, &mut self.buffers.rx_wire()[..body_len]).await?;
+        let clear_len = self.rx.decrypt(&mut self.buffers.rx_wire()[..body_len])?;
         self.rx_start = 0;
         self.rx_end = clear_len;
         Ok(())

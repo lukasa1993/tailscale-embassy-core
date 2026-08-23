@@ -11,8 +11,9 @@ Embassy applications.
 
 The crate provides fixed-capacity machine and node keys, TS2021 control/Noise
 and HTTP/2 state, authenticated map handling, DERP framing, encrypted disco
-Ping/Pong, IPv4/UDP and ICMP parsing, packet-filter enforcement, and a
-single-peer WireGuard engine. Platform behavior is supplied through bounded
+Ping/Pong, IPv4/UDP and ICMP parsing, packet-filter enforcement, and a bounded
+multi-peer WireGuard router with a small on-demand session cache. Platform
+behavior is supplied through bounded
 `Clock`, `Rng`, `Storage`, `TcpTransport`, `TlsTransport`, and `UdpTransport`
 traits. The default build does not enable an allocator.
 
