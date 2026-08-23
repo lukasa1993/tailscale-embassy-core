@@ -12,7 +12,10 @@ use wireguard_sans_io::{
     StaticSecret, Tunnel,
 };
 
-use crate::packet::{PacketError, UdpPacket, encode_udp_ipv4, parse_udp_ipv4};
+use crate::packet::{
+    IcmpEchoRequest, PacketError, UdpPacket, encode_icmp_echo_reply, encode_udp_ipv4,
+    parse_icmp_echo_request, parse_udp_ipv4,
+};
 use crate::{Clock, NodePrivateKey, NodePublicKey, Rng};
 
 /// Maximum inner IPv4 packet retained while a handshake completes.
@@ -23,7 +26,7 @@ pub const WIREGUARD_BUFFER_SIZE: usize = 2048;
 /// One-peer tunnel error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TunnelError {
-    /// IPv4/UDP packet construction or validation failed.
+    /// Inner IPv4 packet construction or validation failed.
     Packet(PacketError),
     /// WireGuard rejected a packet, key, replay, buffer, or protocol state.
     WireGuard,
@@ -64,13 +67,15 @@ pub struct Outbound<'a> {
 pub enum Inbound<'a> {
     /// Decrypted and structurally validated fixed-peer UDP packet.
     Udp(UdpPacket<'a>),
+    /// Decrypted and structurally validated fixed-peer ICMP echo request.
+    IcmpEcho(IcmpEchoRequest<'a>),
     /// Handshake/cookie response to return to the peer through DERP.
     Reply(Outbound<'a>),
     /// Authenticated keepalive or state transition with no application payload.
     Idle,
 }
 
-/// Fixed-peer IPv4/UDP WireGuard state.
+/// Fixed-peer IPv4 WireGuard state.
 pub struct FixedPeerTunnel {
     local_address: Ipv4Addr,
     peer_address: Ipv4Addr,
@@ -160,6 +165,29 @@ impl FixedPeerTunnel {
         self.encapsulate_pending(clock, rng, out)
     }
 
+    /// Build and encrypt an ICMP echo reply to a request returned by
+    /// [`Self::receive`].
+    pub fn send_icmp_echo_reply<'a>(
+        &mut self,
+        clock: &impl Clock,
+        rng: &mut impl Rng,
+        request: IcmpEchoRequest<'_>,
+        out: &'a mut [u8],
+    ) -> Result<Outbound<'a>, TunnelError> {
+        if request.source != self.peer_address || request.destination != self.local_address {
+            return Err(TunnelError::WrongPeer);
+        }
+        if out.len() < WIREGUARD_BUFFER_SIZE {
+            return Err(TunnelError::BufferTooSmall);
+        }
+        if self.pending_len != 0 {
+            return Err(TunnelError::PendingPacket);
+        }
+        let packet = encode_icmp_echo_reply(request, &mut self.pending)?;
+        self.pending_len = packet.len();
+        self.encapsulate_pending(clock, rng, out)
+    }
+
     /// Process one WireGuard datagram delivered by the configured DERP peer.
     pub fn receive<'a>(
         &mut self,
@@ -189,11 +217,27 @@ impl FixedPeerTunnel {
             Received::Data(cleartext) => {
                 let length = wireguard_sans_io::ip_packet_len(cleartext)
                     .ok_or(TunnelError::Packet(PacketError::Length))?;
-                let packet = parse_udp_ipv4(&cleartext[..length])?;
-                if packet.source != self.peer_address || packet.destination != self.local_address {
-                    return Err(TunnelError::WrongPeer);
+                match cleartext[9] {
+                    17 => {
+                        let packet = parse_udp_ipv4(&cleartext[..length])?;
+                        if packet.source != self.peer_address
+                            || packet.destination != self.local_address
+                        {
+                            return Err(TunnelError::WrongPeer);
+                        }
+                        Ok(Inbound::Udp(packet))
+                    }
+                    1 => {
+                        let packet = parse_icmp_echo_request(&cleartext[..length])?;
+                        if packet.source != self.peer_address
+                            || packet.destination != self.local_address
+                        {
+                            return Err(TunnelError::WrongPeer);
+                        }
+                        Ok(Inbound::IcmpEcho(packet))
+                    }
+                    _ => Err(TunnelError::Packet(PacketError::NotUdp)),
                 }
-                Ok(Inbound::Udp(packet))
             }
             Received::Reply(reply) => Ok(Inbound::Reply(Outbound {
                 kind: OutboundKind::Handshake,

@@ -94,8 +94,10 @@ macro_rules! private_key {
 
 public_key!(MachinePublicKey, "mkey:");
 public_key!(NodePublicKey, "nodekey:");
+public_key!(DiscoPublicKey, "discokey:");
 private_key!(MachinePrivateKey, MachinePublicKey);
 private_key!(NodePrivateKey, NodePublicKey);
+private_key!(DiscoPrivateKey, DiscoPublicKey);
 
 /// Persisted identity keys.
 #[derive(Clone, Debug, Zeroize, ZeroizeOnDrop)]

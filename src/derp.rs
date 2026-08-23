@@ -20,7 +20,9 @@ pub const MIN_DERP_FRAME_BUFFER: usize = FRAME_HEADER_LEN + MAX_DERP_PACKET + 64
 /// DERP v2 protocol version.
 pub const PROTOCOL_VERSION: u8 = 2;
 const SERVER_KEY_MAGIC: [u8; 8] = [0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91];
-const CLIENT_INFO_JSON: &[u8] = b"{\"version\":2}";
+// Matches Tailscale's `derp.ClientInfo`: advertising CanAckPings is valid only
+// because `DerpClient::receive` answers every server ping synchronously.
+const CLIENT_INFO_JSON: &[u8] = b"{\"version\":2,\"CanAckPings\":true}";
 
 /// DERP frame type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +40,8 @@ pub enum FrameType {
     RecvPacket = 0x05,
     /// Legacy one-way keepalive.
     KeepAlive = 0x06,
+    /// Whether this is the client's preferred/home relay.
+    NotePreferred = 0x07,
     /// Peer has disconnected.
     PeerGone = 0x08,
     /// Eight-byte ping.
@@ -61,6 +65,7 @@ impl TryFrom<u8> for FrameType {
             0x04 => Ok(Self::SendPacket),
             0x05 => Ok(Self::RecvPacket),
             0x06 => Ok(Self::KeepAlive),
+            0x07 => Ok(Self::NotePreferred),
             0x08 => Ok(Self::PeerGone),
             0x12 => Ok(Self::Ping),
             0x13 => Ok(Self::Pong),
@@ -123,12 +128,19 @@ pub enum DerpEvent<'frame, 'reply> {
     },
     /// A pong frame must be written to the relay.
     Reply(&'reply [u8]),
-    /// Keepalive or informational event requiring no application action.
+    /// Keepalive or pong requiring no application action.
     Idle,
+    /// Relay health state; an empty payload restores healthy status.
+    Health(&'frame [u8]),
     /// The relay reports that a peer is gone.
     PeerGone(NodePublicKey),
     /// Relay is restarting and the connection should be recreated.
-    Restarting,
+    Restarting {
+        /// Server-advised delay before reconnecting.
+        reconnect_in_ms: u32,
+        /// Server-advised interval during which reconnects should be retried.
+        try_for_ms: u32,
+    },
 }
 
 /// Fixed-state DERP identity and frame codec.
@@ -141,6 +153,8 @@ pub struct DerpSession {
 /// An event returned by the asynchronous relay connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DerpIncoming {
+    /// A keepalive, pong, or answered ping proved the relay connection alive.
+    Activity,
     /// A WireGuard datagram was copied into the caller's output buffer.
     Packet {
         /// Source node public key.
@@ -150,8 +164,19 @@ pub enum DerpIncoming {
     },
     /// The relay reported that a peer disconnected.
     PeerGone(NodePublicKey),
-    /// The relay is restarting; the caller must select/reconnect a relay.
-    Restarting,
+    /// Relay health text was copied into the caller's output buffer.
+    Health {
+        /// Number of health-message bytes copied.
+        len: usize,
+    },
+    /// The relay is restarting; the caller must reconnect after the advised
+    /// delay and honor the bounded retry window.
+    Restarting {
+        /// Server-advised delay before reconnecting.
+        reconnect_in_ms: u32,
+        /// Server-advised retry interval.
+        try_for_ms: u32,
+    },
 }
 
 /// One authenticated, fixed-buffer DERP connection.
@@ -219,7 +244,8 @@ impl<'a, T: TlsTransport> DerpClient<'a, T> {
                 DerpEvent::Reply(bytes) => {
                     tls_write_all(&mut client.transport, bytes).await?;
                 }
-                DerpEvent::Restarting => return Err(DerpError::State),
+                DerpEvent::Restarting { .. } => return Err(DerpError::State),
+                DerpEvent::Health(_) => return Err(DerpError::FrameType),
                 DerpEvent::Packet { .. } | DerpEvent::PeerGone(_) => {
                     return Err(DerpError::FrameType);
                 }
@@ -242,8 +268,18 @@ impl<'a, T: TlsTransport> DerpClient<'a, T> {
         Ok(())
     }
 
-    /// Receive the next data-plane or peer-state event. Keepalives and pings
-    /// are handled internally. Packet bytes are copied into `out`.
+    /// Tell the relay whether it is the client's control-selected home DERP.
+    pub async fn note_preferred(&mut self, preferred: bool) -> Result<(), DerpError> {
+        let mut frame = [0u8; FRAME_HEADER_LEN + 1];
+        encode_header(FrameType::NotePreferred, 1, &mut frame)?;
+        frame[FRAME_HEADER_LEN] = u8::from(preferred);
+        tls_write_all(&mut self.transport, &frame).await?;
+        Ok(())
+    }
+
+    /// Receive the next relay event. Pings are answered before
+    /// [`DerpIncoming::Activity`] is returned. Packet or health bytes are
+    /// copied into `out`.
     pub async fn receive(&mut self, out: &mut [u8]) -> Result<DerpIncoming, DerpError> {
         let mut reply = [0u8; FRAME_HEADER_LEN + 8];
         loop {
@@ -266,8 +302,23 @@ impl<'a, T: TlsTransport> DerpClient<'a, T> {
                     tls_write_all(&mut self.transport, bytes).await?;
                 }
                 DerpEvent::PeerGone(peer) => return Ok(DerpIncoming::PeerGone(peer)),
-                DerpEvent::Restarting => return Ok(DerpIncoming::Restarting),
-                DerpEvent::Ready | DerpEvent::Idle => {}
+                DerpEvent::Health(problem) => {
+                    if out.len() < problem.len() {
+                        return Err(DerpError::Length);
+                    }
+                    out[..problem.len()].copy_from_slice(problem);
+                    return Ok(DerpIncoming::Health { len: problem.len() });
+                }
+                DerpEvent::Restarting {
+                    reconnect_in_ms,
+                    try_for_ms,
+                } => {
+                    return Ok(DerpIncoming::Restarting {
+                        reconnect_in_ms,
+                        try_for_ms,
+                    });
+                }
+                DerpEvent::Ready | DerpEvent::Idle => return Ok(DerpIncoming::Activity),
             }
         }
     }
@@ -275,6 +326,12 @@ impl<'a, T: TlsTransport> DerpClient<'a, T> {
     /// Close the verified TLS connection.
     pub async fn close(&mut self) -> Result<(), DerpError> {
         self.transport.close().await.map_err(Into::into)
+    }
+
+    /// Consume a dead or closed connection and return its caller-owned frame
+    /// storage for a reconnect attempt.
+    pub fn release_frame_buffer(self) -> &'a mut [u8] {
+        self.frame_buffer
     }
 
     /// Whether the DERP identity handshake completed successfully.
@@ -410,9 +467,8 @@ impl DerpSession {
                 reply[5..13].copy_from_slice(frame.payload);
                 Ok(DerpEvent::Reply(&reply[..13]))
             }
-            FrameType::KeepAlive | FrameType::Pong | FrameType::Health if self.ready => {
-                Ok(DerpEvent::Idle)
-            }
+            FrameType::KeepAlive | FrameType::Pong if self.ready => Ok(DerpEvent::Idle),
+            FrameType::Health if self.ready => Ok(DerpEvent::Health(frame.payload)),
             FrameType::PeerGone if self.ready => {
                 if frame.payload.len() < 32 {
                     return Err(DerpError::Length);
@@ -423,7 +479,23 @@ impl DerpSession {
                         .map_err(|_| DerpError::Length)?,
                 )))
             }
-            FrameType::Restarting if self.ready => Ok(DerpEvent::Restarting),
+            FrameType::Restarting if self.ready => {
+                if frame.payload.len() < 8 {
+                    return Err(DerpError::Length);
+                }
+                Ok(DerpEvent::Restarting {
+                    reconnect_in_ms: u32::from_be_bytes(
+                        frame.payload[..4]
+                            .try_into()
+                            .map_err(|_| DerpError::Length)?,
+                    ),
+                    try_for_ms: u32::from_be_bytes(
+                        frame.payload[4..8]
+                            .try_into()
+                            .map_err(|_| DerpError::Length)?,
+                    ),
+                })
+            }
             _ => Err(DerpError::FrameType),
         }
     }

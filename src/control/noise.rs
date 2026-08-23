@@ -496,13 +496,13 @@ mod tests {
         let control_secret = StaticSecret::from([11u8; 32]);
         let control = MachinePublicKey::from_bytes(X25519Public::from(&control_secret).to_bytes());
         let (_, wire) = ControlHandshake::start(
-            b"Tailscale Control Protocol v130",
+            b"Tailscale Control Protocol v28",
             &machine,
             control,
             &mut TestRng(1),
         )
         .unwrap();
-        assert_eq!(&wire[..2], &130u16.to_be_bytes());
+        assert_eq!(&wire[..2], &CAPABILITY_VERSION.to_be_bytes());
         assert_eq!(wire[2], 1);
         assert_eq!(u16::from_be_bytes([wire[3], wire[4]]), 96);
         let mut encoded = [0u8; CONTROL_INIT_BASE64_LEN];

@@ -2,23 +2,27 @@
 
 use core::str;
 
+use serde::Serialize;
+
 use crate::control::h2::{CLIENT_PREFACE, H2_FRAME_HEADER_LEN, H2FrameHeader};
 use crate::control::{
     CONTROL_INIT_BASE64_LEN, ControlHandshake, ControlMap, ControlNoiseIo, H2Error, MapError,
-    NoiseError, Registration, encode_request_headers, parse_control_key, parse_map_response,
-    parse_registration_response,
+    MapEvent, NoiseError, Registration, apply_map_response, encode_request_headers,
+    parse_control_key, parse_map_response, parse_registration_response,
 };
 use crate::traits::{tls_read_exact, tls_write_all};
-use crate::{CAPABILITY_VERSION, Endpoint, KeySet, Rng, TlsTransport, TransportError};
+use crate::{
+    CAPABILITY_VERSION, DiscoPrivateKey, Endpoint, KeySet, Rng, TlsTransport, TransportError,
+};
 
 /// Minimum scratch space for HTTP headers, request JSON, and HPACK blocks.
 pub const MIN_HTTP_SCRATCH: usize = 2048;
-const CONTROL_PROLOGUE: &[u8] = b"Tailscale Control Protocol v130";
+const CONTROL_PROLOGUE_PREFIX: &[u8] = b"Tailscale Control Protocol v";
 const CHALLENGE_MAGIC: [u8; 5] = [0xff, 0xff, 0xff, b'T', b'S'];
 const MAX_CHALLENGE: usize = 1024;
 
 /// Resolved and authenticated control endpoint configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct ControlConfig<'a> {
     /// Certificate and HTTP authority name.
     pub hostname: &'a str,
@@ -28,6 +32,8 @@ pub struct ControlConfig<'a> {
     pub device_hostname: &'a str,
     /// Whether control should register an ephemeral node.
     pub ephemeral: bool,
+    /// Process-ephemeral discovery key advertised for DERP disco messages.
+    pub disco_key: &'a DiscoPrivateKey,
 }
 
 /// End-to-end control workflow failure.
@@ -82,9 +88,12 @@ pub struct ControlClient<T> {
     device_hostname: heapless::String<64>,
     node_key_text: [u8; 72],
     node_key_len: usize,
+    disco_key_text: [u8; 73],
+    disco_key_len: usize,
     next_stream_id: u32,
     map_stream_id: Option<u32>,
     map_headers_seen: bool,
+    preferred_derp: u16,
     prefetched: [u8; 5],
     prefetched_start: usize,
     prefetched_end: usize,
@@ -116,7 +125,7 @@ impl<T: TlsTransport> ControlClient<T> {
         key_transport
             .connect_verified(config.endpoint, config.hostname)
             .await?;
-        let key_request_len = build_key_request(config.hostname, scratch)?;
+        let key_request_len = build_key_request(config.hostname, CAPABILITY_VERSION, scratch)?;
         tls_write_all(&mut key_transport, &scratch[..key_request_len]).await?;
         let header_len = read_http1_headers(&mut key_transport, scratch).await?;
         if status_code(&scratch[..header_len])? != 200 {
@@ -133,8 +142,10 @@ impl<T: TlsTransport> ControlClient<T> {
         transport
             .connect_verified(config.endpoint, config.hostname)
             .await?;
+        let mut prologue = [0u8; 64];
+        let prologue_len = build_control_prologue(CAPABILITY_VERSION, &mut prologue)?;
         let (handshake, initiation) =
-            ControlHandshake::start(CONTROL_PROLOGUE, &keys.machine, control_key, rng)?;
+            ControlHandshake::start(&prologue[..prologue_len], &keys.machine, control_key, rng)?;
         let mut encoded = [0u8; CONTROL_INIT_BASE64_LEN];
         let encoded_len = ControlHandshake::encode_http_header(&initiation, &mut encoded)?;
         let request_len = build_upgrade_request(config.hostname, &encoded[..encoded_len], scratch)?;
@@ -159,9 +170,12 @@ impl<T: TlsTransport> ControlClient<T> {
             device_hostname,
             node_key_text: [0; 72],
             node_key_len: 0,
+            disco_key_text: [0; 73],
+            disco_key_len: 0,
             next_stream_id: 1,
             map_stream_id: None,
             map_headers_seen: false,
+            preferred_derp: 0,
             prefetched: [0; 5],
             prefetched_start: 0,
             prefetched_end: 0,
@@ -175,6 +189,11 @@ impl<T: TlsTransport> ControlClient<T> {
             .node
             .public()
             .write_prefixed(&mut client.node_key_text)
+            .map_err(|_| ControlError::Configuration)?;
+        client.disco_key_len = config
+            .disco_key
+            .public()
+            .write_prefixed(&mut client.disco_key_text)
             .map_err(|_| ControlError::Configuration)?;
 
         client.io.write_all(CLIENT_PREFACE).await?;
@@ -235,7 +254,9 @@ impl<T: TlsTransport> ControlClient<T> {
         let body_len = build_map_json(
             CAPABILITY_VERSION,
             self.node_key(),
+            self.disco_key(),
             &self.device_hostname,
+            self.preferred_derp,
             scratch,
         )?;
         let mut hpack = [0u8; 512];
@@ -248,12 +269,78 @@ impl<T: TlsTransport> ControlClient<T> {
         Ok(())
     }
 
-    /// Read and parse the next length-prefixed full map response.
+    /// Report the DERP region on which this node is actively listening.
     ///
-    /// The initial response is full. Incremental responses that omit the DERP
-    /// map are currently rejected; callers should reconnect and request a new
-    /// full map rather than applying ambiguous partial state.
+    /// This endpoint update must be sent before starting the long-lived map
+    /// stream because this bounded HTTP/2 client deliberately processes only
+    /// one response body at a time.
+    pub async fn update_home_derp(
+        &mut self,
+        region: u16,
+        scratch: &mut [u8],
+        response: &mut [u8],
+    ) -> Result<(), ControlError> {
+        if self.map_stream_id.is_some()
+            || region == 0
+            || scratch.len() < MIN_HTTP_SCRATCH
+            || response.len() < 512
+        {
+            return Err(ControlError::Configuration);
+        }
+        let body_len = build_endpoint_update_json(
+            CAPABILITY_VERSION,
+            self.node_key(),
+            self.disco_key(),
+            &self.device_hostname,
+            region,
+            scratch,
+        )?;
+        let hpack_len = 512.min(response.len());
+        let stream = self
+            .send_post(
+                "/machine/map",
+                &scratch[..body_len],
+                &mut response[..hpack_len],
+            )
+            .await?;
+        let _ = self.read_complete_response(stream, response).await?;
+        self.preferred_derp = region;
+        Ok(())
+    }
+
+    /// Read and parse the first complete length-prefixed map response.
     pub async fn next_map(&mut self, json: &mut [u8]) -> Result<ControlMap, ControlError> {
+        let length = self.read_map_json(json).await?;
+        parse_map_response(&json[..length]).map_err(Into::into)
+    }
+
+    /// Read the next keepalive or incremental map response and apply it
+    /// atomically to `current`.
+    pub async fn next_map_update(
+        &mut self,
+        current: &mut ControlMap,
+        json: &mut [u8],
+    ) -> Result<MapEvent, ControlError> {
+        let length = self.read_map_json(json).await?;
+        apply_map_response(current, &json[..length]).map_err(Into::into)
+    }
+
+    /// Close the authenticated channel.
+    pub async fn close(&mut self) -> Result<(), ControlError> {
+        self.io.close().await.map_err(Into::into)
+    }
+
+    fn node_key(&self) -> &str {
+        str::from_utf8(&self.node_key_text[..self.node_key_len])
+            .expect("canonical node key is ASCII")
+    }
+
+    fn disco_key(&self) -> &str {
+        str::from_utf8(&self.disco_key_text[..self.disco_key_len])
+            .expect("canonical disco key is ASCII")
+    }
+
+    async fn read_map_json(&mut self, json: &mut [u8]) -> Result<usize, ControlError> {
         let stream = self.map_stream_id.ok_or(ControlError::Configuration)?;
         if !self.map_headers_seen {
             self.await_headers(stream).await?;
@@ -266,17 +353,7 @@ impl<T: TlsTransport> ControlClient<T> {
             return Err(ControlError::BufferTooSmall);
         }
         self.read_stream_exact(stream, &mut json[..length]).await?;
-        parse_map_response(&json[..length]).map_err(Into::into)
-    }
-
-    /// Close the authenticated channel.
-    pub async fn close(&mut self) -> Result<(), ControlError> {
-        self.io.close().await.map_err(Into::into)
-    }
-
-    fn node_key(&self) -> &str {
-        str::from_utf8(&self.node_key_text[..self.node_key_len])
-            .expect("canonical node key is ASCII")
+        Ok(length)
     }
 
     async fn send_post(
@@ -573,9 +650,18 @@ impl<T: TlsTransport> ControlClient<T> {
     }
 }
 
-fn build_key_request(host: &str, out: &mut [u8]) -> Result<usize, ControlError> {
+fn build_control_prologue(version: u16, out: &mut [u8]) -> Result<usize, ControlError> {
     let mut writer = Writer::new(out);
-    writer.bytes(b"GET /key?v=130 HTTP/1.1\r\nHost: ")?;
+    writer.bytes(CONTROL_PROLOGUE_PREFIX)?;
+    writer.decimal(version as usize)?;
+    Ok(writer.len)
+}
+
+fn build_key_request(host: &str, version: u16, out: &mut [u8]) -> Result<usize, ControlError> {
+    let mut writer = Writer::new(out);
+    writer.bytes(b"GET /key?v=")?;
+    writer.decimal(version as usize)?;
+    writer.bytes(b" HTTP/1.1\r\nHost: ")?;
     writer.bytes(host.as_bytes())?;
     writer.bytes(b"\r\nConnection: close\r\nAccept: application/json\r\n\r\n")?;
     Ok(writer.len)
@@ -595,6 +681,71 @@ fn build_upgrade_request(
     Ok(writer.len)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RegistrationAuth<'a> {
+    auth_key: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct NetInfoRequest {
+    #[serde(rename = "PreferredDERP")]
+    preferred_derp: u16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostinfoRequest<'a> {
+    hostname: &'a str,
+    app: &'static str,
+    #[serde(rename = "IPNVersion")]
+    ipn_version: &'static str,
+    #[serde(rename = "BackendLogID")]
+    backend_log_id: &'a str,
+    #[serde(rename = "NetInfo", skip_serializing_if = "Option::is_none")]
+    net_info: Option<NetInfoRequest>,
+}
+
+impl<'a> HostinfoRequest<'a> {
+    fn new(node_key: &'a str, hostname: &'a str, preferred_derp: u16) -> Self {
+        Self {
+            hostname,
+            app: "bluenordic-embassy",
+            ipn_version: "0.1.0",
+            backend_log_id: node_key.strip_prefix("nodekey:").unwrap_or(node_key),
+            net_info: (preferred_derp != 0).then_some(NetInfoRequest { preferred_derp }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RegistrationRequest<'a> {
+    version: u16,
+    node_key: &'a str,
+    auth: RegistrationAuth<'a>,
+    hostinfo: HostinfoRequest<'a>,
+    ephemeral: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct MapRequest<'a> {
+    version: u16,
+    keep_alive: bool,
+    node_key: &'a str,
+    disco_key: &'a str,
+    endpoints: &'a [&'a str],
+    stream: bool,
+    omit_peers: bool,
+    hostinfo: HostinfoRequest<'a>,
+}
+
+fn serialize_json(value: &impl Serialize, out: &mut [u8]) -> Result<usize, ControlError> {
+    serde_json_core::to_slice(value, out).map_err(|_| ControlError::BufferTooSmall)
+}
+
 fn build_registration_json(
     version: u16,
     node_key: &str,
@@ -603,36 +754,64 @@ fn build_registration_json(
     ephemeral: bool,
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
-    let mut writer = Writer::new(out);
-    writer.bytes(b"{\"Version\":")?;
-    writer.decimal(version as usize)?;
-    writer.bytes(b",\"NodeKey\":")?;
-    writer.json_string(node_key)?;
-    writer.bytes(b",\"Auth\":{\"AuthKey\":")?;
-    writer.json_string(auth_key)?;
-    writer.bytes(b"},\"Hostinfo\":{\"Hostname\":")?;
-    writer.json_string(hostname)?;
-    writer.bytes(b",\"App\":\"bluenordic-embassy\",\"IPNVersion\":\"0.1.0\"},\"Ephemeral\":")?;
-    writer.bytes(if ephemeral { b"true" } else { b"false" })?;
-    writer.byte(b'}')?;
-    Ok(writer.len)
+    serialize_json(
+        &RegistrationRequest {
+            version,
+            node_key,
+            auth: RegistrationAuth { auth_key },
+            hostinfo: HostinfoRequest::new(node_key, hostname, 0),
+            ephemeral,
+        },
+        out,
+    )
 }
 
 fn build_map_json(
     version: u16,
     node_key: &str,
+    disco_key: &str,
     hostname: &str,
+    preferred_derp: u16,
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
-    let mut writer = Writer::new(out);
-    writer.bytes(b"{\"Version\":")?;
-    writer.decimal(version as usize)?;
-    writer.bytes(b",\"KeepAlive\":true,\"NodeKey\":")?;
-    writer.json_string(node_key)?;
-    writer.bytes(b",\"Stream\":true,\"OmitPeers\":false,\"Hostinfo\":{\"Hostname\":")?;
-    writer.json_string(hostname)?;
-    writer.bytes(b"}}")?;
-    Ok(writer.len)
+    serialize_json(
+        &MapRequest {
+            version,
+            keep_alive: true,
+            node_key,
+            disco_key,
+            // Capability 28's field did not use `omitempty`; an explicit
+            // empty list advertises DERP-only operation.
+            endpoints: &[],
+            stream: true,
+            omit_peers: false,
+            hostinfo: HostinfoRequest::new(node_key, hostname, preferred_derp),
+        },
+        out,
+    )
+}
+
+fn build_endpoint_update_json(
+    version: u16,
+    node_key: &str,
+    disco_key: &str,
+    hostname: &str,
+    preferred_derp: u16,
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
+    serialize_json(
+        &MapRequest {
+            version,
+            keep_alive: true,
+            node_key,
+            disco_key,
+            endpoints: &[],
+            stream: false,
+            omit_peers: true,
+            hostinfo: HostinfoRequest::new(node_key, hostname, preferred_derp),
+        },
+        out,
+    )
 }
 
 async fn read_http1_headers<T: TlsTransport>(
@@ -739,27 +918,6 @@ impl<'a> Writer<'a> {
         digits[..len].reverse();
         self.bytes(&digits[..len])
     }
-
-    fn json_string(&mut self, value: &str) -> Result<(), ControlError> {
-        self.byte(b'"')?;
-        for byte in value.bytes() {
-            match byte {
-                b'"' => self.bytes(br#"\""#)?,
-                b'\\' => self.bytes(br#"\\"#)?,
-                b'\n' => self.bytes(br#"\n"#)?,
-                b'\r' => self.bytes(br#"\r"#)?,
-                b'\t' => self.bytes(br#"\t"#)?,
-                0x00..=0x1f => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    self.bytes(b"\\u00")?;
-                    self.byte(HEX[(byte >> 4) as usize])?;
-                    self.byte(HEX[(byte & 0x0f) as usize])?;
-                }
-                _ => self.byte(byte)?,
-            }
-        }
-        self.byte(b'"')
-    }
 }
 
 #[cfg(test)]
@@ -770,7 +928,7 @@ mod tests {
     fn registration_json_escapes_values_and_does_not_allocate() {
         let mut out = [0u8; 512];
         let len = build_registration_json(
-            130,
+            CAPABILITY_VERSION,
             "nodekey:0011",
             "runtime-credential-test\"x",
             "sensor-1",
@@ -780,7 +938,7 @@ mod tests {
         .unwrap();
         let text = str::from_utf8(&out[..len]).unwrap();
         assert!(text.contains("runtime-credential-test\\\"x"));
-        assert!(text.contains("\"Version\":130"));
+        assert!(text.contains("\"Version\":28"));
         assert!(!text.contains("tokio"));
     }
 
@@ -799,11 +957,53 @@ mod tests {
     #[test]
     fn map_request_does_not_claim_unsupported_features() {
         let mut out = [0u8; 512];
-        let len = build_map_json(130, "nodekey:0011", "sensor-1", &mut out).unwrap();
+        let len = build_map_json(
+            CAPABILITY_VERSION,
+            "nodekey:0011",
+            "discokey:2233",
+            "sensor-1",
+            12,
+            &mut out,
+        )
+        .unwrap();
         let text = str::from_utf8(&out[..len]).unwrap();
         assert!(text.contains("\"Stream\":true"));
         assert!(text.contains("\"OmitPeers\":false"));
-        assert!(!text.contains("Endpoints"));
+        assert!(text.contains("\"PreferredDERP\":12"));
+        assert!(text.contains("\"Endpoints\":[]"));
+        assert!(text.contains("\"DiscoKey\":\"discokey:2233\""));
         assert!(!text.contains("Compress"));
+    }
+
+    #[test]
+    fn endpoint_update_reports_the_connected_derp_without_fixed_addresses() {
+        let mut out = [0u8; 512];
+        let len = build_endpoint_update_json(
+            CAPABILITY_VERSION,
+            "nodekey:0011",
+            "discokey:2233",
+            "sensor-1",
+            12,
+            &mut out,
+        )
+        .unwrap();
+        let text = str::from_utf8(&out[..len]).unwrap();
+        assert!(text.contains("\"PreferredDERP\":12"));
+        assert!(text.contains("\"OmitPeers\":true"));
+        assert!(text.contains("\"Stream\":false"));
+        assert!(!text.contains("100."));
+        assert!(text.contains("\"Endpoints\":[]"));
+    }
+
+    #[test]
+    fn control_key_and_noise_prologue_use_same_capability() {
+        let mut out = [0u8; 128];
+        let len =
+            build_key_request("controlplane.tailscale.com", CAPABILITY_VERSION, &mut out).unwrap();
+        let text = str::from_utf8(&out[..len]).unwrap();
+        assert!(text.starts_with("GET /key?v=28 HTTP/1.1"));
+
+        let len = build_control_prologue(CAPABILITY_VERSION, &mut out).unwrap();
+        assert_eq!(&out[..len], b"Tailscale Control Protocol v28");
     }
 }
