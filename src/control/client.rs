@@ -1,0 +1,809 @@
+//! Async TS2021 registration and map-stream orchestration.
+
+use core::str;
+
+use crate::control::h2::{CLIENT_PREFACE, H2_FRAME_HEADER_LEN, H2FrameHeader};
+use crate::control::{
+    CONTROL_INIT_BASE64_LEN, ControlHandshake, ControlMap, ControlNoiseIo, H2Error, MapError,
+    NoiseError, Registration, encode_request_headers, parse_control_key, parse_map_response,
+    parse_registration_response,
+};
+use crate::traits::{tls_read_exact, tls_write_all};
+use crate::{CAPABILITY_VERSION, Endpoint, KeySet, Rng, TlsTransport, TransportError};
+
+/// Minimum scratch space for HTTP headers, request JSON, and HPACK blocks.
+pub const MIN_HTTP_SCRATCH: usize = 2048;
+const CONTROL_PROLOGUE: &[u8] = b"Tailscale Control Protocol v130";
+const CHALLENGE_MAGIC: [u8; 5] = [0xff, 0xff, 0xff, b'T', b'S'];
+const MAX_CHALLENGE: usize = 1024;
+
+/// Resolved and authenticated control endpoint configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlConfig<'a> {
+    /// Certificate and HTTP authority name.
+    pub hostname: &'a str,
+    /// Pre-resolved public control endpoint, normally port 443.
+    pub endpoint: Endpoint,
+    /// Bounded device hostname sent to control.
+    pub device_hostname: &'a str,
+    /// Whether control should register an ephemeral node.
+    pub ephemeral: bool,
+}
+
+/// End-to-end control workflow failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlError {
+    /// Caller scratch/body buffer is too small.
+    BufferTooSmall,
+    /// Hostname or request field cannot be encoded safely.
+    Configuration,
+    /// Verified TLS transport failed.
+    Transport(TransportError),
+    /// HTTP/1 response or upgrade was malformed/unsuccessful.
+    Http1,
+    /// Noise IK handshake or record failed.
+    Noise(NoiseError),
+    /// HTTP/2 state/frame failed.
+    H2(H2Error),
+    /// Control JSON/key/address failed validation.
+    Map(MapError),
+    /// The map stream ended.
+    MapClosed,
+}
+
+impl From<TransportError> for ControlError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<NoiseError> for ControlError {
+    fn from(error: NoiseError) -> Self {
+        Self::Noise(error)
+    }
+}
+
+impl From<H2Error> for ControlError {
+    fn from(error: H2Error) -> Self {
+        Self::H2(error)
+    }
+}
+
+impl From<MapError> for ControlError {
+    fn from(error: MapError) -> Self {
+        Self::Map(error)
+    }
+}
+
+/// Long-lived authenticated control connection.
+pub struct ControlClient<T> {
+    io: ControlNoiseIo<T>,
+    authority: heapless::String<64>,
+    device_hostname: heapless::String<64>,
+    node_key_text: [u8; 72],
+    node_key_len: usize,
+    next_stream_id: u32,
+    map_stream_id: Option<u32>,
+    map_headers_seen: bool,
+    prefetched: [u8; 5],
+    prefetched_start: usize,
+    prefetched_end: usize,
+    data_stream: u32,
+    data_remaining: usize,
+    data_padding: usize,
+    data_flow_len: usize,
+    data_end_stream: bool,
+}
+
+impl<T: TlsTransport> ControlClient<T> {
+    /// Fetch the control key over verified TLS, perform TS2021 Noise IK, and
+    /// initialize a bounded HTTP/2 connection.
+    pub async fn connect<K: TlsTransport>(
+        mut key_transport: K,
+        mut transport: T,
+        config: ControlConfig<'_>,
+        keys: &KeySet,
+        rng: &mut impl Rng,
+        scratch: &mut [u8],
+    ) -> Result<Self, ControlError> {
+        if scratch.len() < MIN_HTTP_SCRATCH
+            || !valid_hostname(config.hostname)
+            || !valid_device_hostname(config.device_hostname)
+        {
+            return Err(ControlError::Configuration);
+        }
+
+        key_transport
+            .connect_verified(config.endpoint, config.hostname)
+            .await?;
+        let key_request_len = build_key_request(config.hostname, scratch)?;
+        tls_write_all(&mut key_transport, &scratch[..key_request_len]).await?;
+        let header_len = read_http1_headers(&mut key_transport, scratch).await?;
+        if status_code(&scratch[..header_len])? != 200 {
+            return Err(ControlError::Http1);
+        }
+        let content_len = content_length(&scratch[..header_len])?;
+        if content_len > scratch.len() {
+            return Err(ControlError::BufferTooSmall);
+        }
+        tls_read_exact(&mut key_transport, &mut scratch[..content_len]).await?;
+        let control_key = parse_control_key(&scratch[..content_len])?;
+        key_transport.close().await?;
+
+        transport
+            .connect_verified(config.endpoint, config.hostname)
+            .await?;
+        let (handshake, initiation) =
+            ControlHandshake::start(CONTROL_PROLOGUE, &keys.machine, control_key, rng)?;
+        let mut encoded = [0u8; CONTROL_INIT_BASE64_LEN];
+        let encoded_len = ControlHandshake::encode_http_header(&initiation, &mut encoded)?;
+        let request_len = build_upgrade_request(config.hostname, &encoded[..encoded_len], scratch)?;
+        tls_write_all(&mut transport, &scratch[..request_len]).await?;
+        let header_len = read_http1_headers(&mut transport, scratch).await?;
+        if status_code(&scratch[..header_len])? != 101 {
+            return Err(ControlError::Http1);
+        }
+
+        let mut response = [0u8; 51];
+        tls_read_exact(&mut transport, &mut response).await?;
+        let session = handshake.finish(&keys.machine, &mut response)?;
+        let io = ControlNoiseIo::new(transport, session);
+
+        let authority =
+            heapless::String::try_from(config.hostname).map_err(|_| ControlError::Configuration)?;
+        let device_hostname = heapless::String::try_from(config.device_hostname)
+            .map_err(|_| ControlError::Configuration)?;
+        let mut client = Self {
+            io,
+            authority,
+            device_hostname,
+            node_key_text: [0; 72],
+            node_key_len: 0,
+            next_stream_id: 1,
+            map_stream_id: None,
+            map_headers_seen: false,
+            prefetched: [0; 5],
+            prefetched_start: 0,
+            prefetched_end: 0,
+            data_stream: 0,
+            data_remaining: 0,
+            data_padding: 0,
+            data_flow_len: 0,
+            data_end_stream: false,
+        };
+        client.node_key_len = keys
+            .node
+            .public()
+            .write_prefixed(&mut client.node_key_text)
+            .map_err(|_| ControlError::Configuration)?;
+
+        client.io.write_all(CLIENT_PREFACE).await?;
+        client
+            .send_frame(
+                H2FrameHeader {
+                    length: 0,
+                    frame_type: 4,
+                    flags: 0,
+                    stream_id: 0,
+                },
+                &[],
+            )
+            .await?;
+        client.read_optional_challenge().await?;
+        Ok(client)
+    }
+
+    /// Register the node with a caller-supplied Tailscale auth key.
+    ///
+    /// The auth key is written only into `scratch` for the duration of this
+    /// request. The caller should zeroize that buffer after this returns.
+    pub async fn register(
+        &mut self,
+        auth_key: &str,
+        ephemeral: bool,
+        scratch: &mut [u8],
+        response: &mut [u8],
+    ) -> Result<Registration, ControlError> {
+        if scratch.len() < MIN_HTTP_SCRATCH || auth_key.is_empty() {
+            return Err(ControlError::BufferTooSmall);
+        }
+        let body_len = build_registration_json(
+            CAPABILITY_VERSION,
+            self.node_key(),
+            auth_key,
+            &self.device_hostname,
+            ephemeral,
+            scratch,
+        )?;
+        let hpack_len = 512.min(response.len());
+        let stream = self
+            .send_post(
+                "/machine/register",
+                &scratch[..body_len],
+                &mut response[..hpack_len],
+            )
+            .await?;
+        let response_len = self.read_complete_response(stream, response).await?;
+        parse_registration_response(&response[..response_len]).map_err(Into::into)
+    }
+
+    /// Start the long-lived map request. Only one map stream may be active.
+    pub async fn start_map(&mut self, scratch: &mut [u8]) -> Result<(), ControlError> {
+        if self.map_stream_id.is_some() || scratch.len() < MIN_HTTP_SCRATCH {
+            return Err(ControlError::Configuration);
+        }
+        let body_len = build_map_json(
+            CAPABILITY_VERSION,
+            self.node_key(),
+            &self.device_hostname,
+            scratch,
+        )?;
+        let mut hpack = [0u8; 512];
+        let stream = self
+            .send_post("/machine/map", &scratch[..body_len], &mut hpack)
+            .await?;
+        self.map_stream_id = Some(stream);
+        self.await_headers(stream).await?;
+        self.map_headers_seen = true;
+        Ok(())
+    }
+
+    /// Read and parse the next length-prefixed full map response.
+    ///
+    /// The initial response is full. Incremental responses that omit the DERP
+    /// map are currently rejected; callers should reconnect and request a new
+    /// full map rather than applying ambiguous partial state.
+    pub async fn next_map(&mut self, json: &mut [u8]) -> Result<ControlMap, ControlError> {
+        let stream = self.map_stream_id.ok_or(ControlError::Configuration)?;
+        if !self.map_headers_seen {
+            self.await_headers(stream).await?;
+            self.map_headers_seen = true;
+        }
+        let mut length = [0u8; 4];
+        self.read_stream_exact(stream, &mut length).await?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length == 0 || length > json.len() {
+            return Err(ControlError::BufferTooSmall);
+        }
+        self.read_stream_exact(stream, &mut json[..length]).await?;
+        parse_map_response(&json[..length]).map_err(Into::into)
+    }
+
+    /// Close the authenticated channel.
+    pub async fn close(&mut self) -> Result<(), ControlError> {
+        self.io.close().await.map_err(Into::into)
+    }
+
+    fn node_key(&self) -> &str {
+        str::from_utf8(&self.node_key_text[..self.node_key_len])
+            .expect("canonical node key is ASCII")
+    }
+
+    async fn send_post(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        hpack: &mut [u8],
+    ) -> Result<u32, ControlError> {
+        let stream = self.next_stream_id;
+        self.next_stream_id = self
+            .next_stream_id
+            .checked_add(2)
+            .ok_or(ControlError::H2(H2Error::Stream))?;
+        let header_len =
+            encode_request_headers(&self.authority, path, body.len(), self.node_key(), hpack)?;
+        self.send_frame(
+            H2FrameHeader {
+                length: header_len,
+                frame_type: 1,
+                flags: 0x04,
+                stream_id: stream,
+            },
+            &hpack[..header_len],
+        )
+        .await?;
+        self.send_frame(
+            H2FrameHeader {
+                length: body.len(),
+                frame_type: 0,
+                flags: 0x01,
+                stream_id: stream,
+            },
+            body,
+        )
+        .await?;
+        Ok(stream)
+    }
+
+    async fn read_complete_response(
+        &mut self,
+        stream: u32,
+        out: &mut [u8],
+    ) -> Result<usize, ControlError> {
+        let mut used = 0usize;
+        loop {
+            let header = self.read_frame_header().await?;
+            match header.frame_type {
+                0 if header.stream_id == stream => {
+                    let (data_len, padding) = self.data_lengths(header).await?;
+                    if used + data_len > out.len() {
+                        return Err(ControlError::BufferTooSmall);
+                    }
+                    self.read_exact(&mut out[used..used + data_len]).await?;
+                    used += data_len;
+                    self.discard(padding).await?;
+                    self.send_window_updates(stream, header.length).await?;
+                    if header.flags & 0x01 != 0 {
+                        return Ok(used);
+                    }
+                }
+                1 if header.stream_id == stream => {
+                    if header.flags & 0x04 == 0 {
+                        return Err(ControlError::H2(H2Error::Unsupported));
+                    }
+                    self.discard(header.length).await?;
+                    if header.flags & 0x01 != 0 {
+                        return Ok(used);
+                    }
+                }
+                _ => self.handle_control_frame(header).await?,
+            }
+        }
+    }
+
+    async fn await_headers(&mut self, stream: u32) -> Result<(), ControlError> {
+        loop {
+            let header = self.read_frame_header().await?;
+            if header.frame_type == 1 && header.stream_id == stream {
+                if header.flags & 0x04 == 0 {
+                    return Err(ControlError::H2(H2Error::Unsupported));
+                }
+                self.discard(header.length).await?;
+                if header.flags & 0x01 != 0 {
+                    return Err(ControlError::MapClosed);
+                }
+                return Ok(());
+            }
+            self.handle_control_frame(header).await?;
+        }
+    }
+
+    async fn read_stream_exact(
+        &mut self,
+        stream: u32,
+        mut out: &mut [u8],
+    ) -> Result<(), ControlError> {
+        while !out.is_empty() {
+            if self.data_remaining == 0 {
+                if self.data_padding != 0 {
+                    self.discard(self.data_padding).await?;
+                    self.data_padding = 0;
+                    self.send_window_updates(self.data_stream, self.data_flow_len)
+                        .await?;
+                    self.data_flow_len = 0;
+                }
+                if self.data_end_stream {
+                    return Err(ControlError::MapClosed);
+                }
+                self.load_next_data(stream).await?;
+                continue;
+            }
+            let take = out.len().min(self.data_remaining);
+            self.read_exact(&mut out[..take]).await?;
+            self.data_remaining -= take;
+            out = &mut out[take..];
+        }
+        Ok(())
+    }
+
+    async fn load_next_data(&mut self, stream: u32) -> Result<(), ControlError> {
+        loop {
+            let header = self.read_frame_header().await?;
+            if header.frame_type == 0 && header.stream_id == stream {
+                let (data_len, padding) = self.data_lengths(header).await?;
+                self.data_stream = stream;
+                self.data_remaining = data_len;
+                self.data_padding = padding;
+                self.data_flow_len = header.length;
+                self.data_end_stream = header.flags & 0x01 != 0;
+                return Ok(());
+            }
+            self.handle_control_frame(header).await?;
+        }
+    }
+
+    async fn data_lengths(
+        &mut self,
+        header: H2FrameHeader,
+    ) -> Result<(usize, usize), ControlError> {
+        if header.flags & 0x08 == 0 {
+            return Ok((header.length, 0));
+        }
+        if header.length == 0 {
+            return Err(ControlError::H2(H2Error::Unsupported));
+        }
+        let mut pad = [0u8; 1];
+        self.read_exact(&mut pad).await?;
+        let padding = pad[0] as usize;
+        if padding + 1 > header.length {
+            return Err(ControlError::H2(H2Error::Unsupported));
+        }
+        Ok((header.length - padding - 1, padding))
+    }
+
+    async fn handle_control_frame(&mut self, header: H2FrameHeader) -> Result<(), ControlError> {
+        match header.frame_type {
+            4 if header.stream_id == 0 => {
+                if header.flags & 0x01 != 0 {
+                    if header.length != 0 {
+                        return Err(ControlError::H2(H2Error::Unsupported));
+                    }
+                    return Ok(());
+                }
+                if header.length % 6 != 0 {
+                    return Err(ControlError::H2(H2Error::Unsupported));
+                }
+                self.discard(header.length).await?;
+                self.send_frame(
+                    H2FrameHeader {
+                        length: 0,
+                        frame_type: 4,
+                        flags: 0x01,
+                        stream_id: 0,
+                    },
+                    &[],
+                )
+                .await
+            }
+            6 if header.stream_id == 0 && header.length == 8 => {
+                let mut opaque = [0u8; 8];
+                self.read_exact(&mut opaque).await?;
+                if header.flags & 0x01 == 0 {
+                    self.send_frame(
+                        H2FrameHeader {
+                            length: 8,
+                            frame_type: 6,
+                            flags: 0x01,
+                            stream_id: 0,
+                        },
+                        &opaque,
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            8 => self.discard(header.length).await,
+            3 | 7 => {
+                self.discard(header.length).await?;
+                Err(ControlError::MapClosed)
+            }
+            _ => {
+                self.discard(header.length).await?;
+                Err(ControlError::H2(H2Error::Unsupported))
+            }
+        }
+    }
+
+    async fn send_window_updates(
+        &mut self,
+        stream: u32,
+        consumed: usize,
+    ) -> Result<(), ControlError> {
+        if consumed == 0 || consumed > 0x7fff_ffff {
+            return Ok(());
+        }
+        let increment = (consumed as u32).to_be_bytes();
+        for stream_id in [0, stream] {
+            self.send_frame(
+                H2FrameHeader {
+                    length: 4,
+                    frame_type: 8,
+                    flags: 0,
+                    stream_id,
+                },
+                &increment,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_frame(
+        &mut self,
+        header: H2FrameHeader,
+        payload: &[u8],
+    ) -> Result<(), ControlError> {
+        if header.length != payload.len() {
+            return Err(ControlError::H2(H2Error::FrameTooLarge));
+        }
+        self.io.write_all(&header.encode()?).await?;
+        if !payload.is_empty() {
+            self.io.write_all(payload).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_frame_header(&mut self) -> Result<H2FrameHeader, ControlError> {
+        let mut bytes = [0u8; H2_FRAME_HEADER_LEN];
+        self.read_exact(&mut bytes).await?;
+        H2FrameHeader::parse(&bytes).map_err(Into::into)
+    }
+
+    async fn read_exact(&mut self, mut out: &mut [u8]) -> Result<(), ControlError> {
+        if self.prefetched_start < self.prefetched_end {
+            let take = out.len().min(self.prefetched_end - self.prefetched_start);
+            out[..take].copy_from_slice(
+                &self.prefetched[self.prefetched_start..self.prefetched_start + take],
+            );
+            self.prefetched_start += take;
+            out = &mut out[take..];
+        }
+        if !out.is_empty() {
+            self.io.read_exact(out).await?;
+        }
+        Ok(())
+    }
+
+    async fn discard(&mut self, mut length: usize) -> Result<(), ControlError> {
+        let mut scratch = [0u8; 128];
+        while length != 0 {
+            let take = length.min(scratch.len());
+            self.read_exact(&mut scratch[..take]).await?;
+            length -= take;
+        }
+        Ok(())
+    }
+
+    async fn read_optional_challenge(&mut self) -> Result<(), ControlError> {
+        let mut magic = [0u8; 5];
+        self.io.read_exact(&mut magic).await?;
+        if magic != CHALLENGE_MAGIC {
+            self.prefetched = magic;
+            self.prefetched_start = 0;
+            self.prefetched_end = magic.len();
+            return Ok(());
+        }
+        let mut length = [0u8; 4];
+        self.io.read_exact(&mut length).await?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length > MAX_CHALLENGE {
+            return Err(ControlError::H2(H2Error::Unsupported));
+        }
+        self.discard(length).await
+    }
+}
+
+fn build_key_request(host: &str, out: &mut [u8]) -> Result<usize, ControlError> {
+    let mut writer = Writer::new(out);
+    writer.bytes(b"GET /key?v=130 HTTP/1.1\r\nHost: ")?;
+    writer.bytes(host.as_bytes())?;
+    writer.bytes(b"\r\nConnection: close\r\nAccept: application/json\r\n\r\n")?;
+    Ok(writer.len)
+}
+
+fn build_upgrade_request(
+    host: &str,
+    initiation: &[u8],
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
+    let mut writer = Writer::new(out);
+    writer.bytes(b"GET /ts2021 HTTP/1.1\r\nHost: ")?;
+    writer.bytes(host.as_bytes())?;
+    writer.bytes(b"\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: ")?;
+    writer.bytes(initiation)?;
+    writer.bytes(b"\r\n\r\n")?;
+    Ok(writer.len)
+}
+
+fn build_registration_json(
+    version: u16,
+    node_key: &str,
+    auth_key: &str,
+    hostname: &str,
+    ephemeral: bool,
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
+    let mut writer = Writer::new(out);
+    writer.bytes(b"{\"Version\":")?;
+    writer.decimal(version as usize)?;
+    writer.bytes(b",\"NodeKey\":")?;
+    writer.json_string(node_key)?;
+    writer.bytes(b",\"Auth\":{\"AuthKey\":")?;
+    writer.json_string(auth_key)?;
+    writer.bytes(b"},\"Hostinfo\":{\"Hostname\":")?;
+    writer.json_string(hostname)?;
+    writer.bytes(b",\"App\":\"bluenordic-embassy\",\"IPNVersion\":\"0.1.0\"},\"Ephemeral\":")?;
+    writer.bytes(if ephemeral { b"true" } else { b"false" })?;
+    writer.byte(b'}')?;
+    Ok(writer.len)
+}
+
+fn build_map_json(
+    version: u16,
+    node_key: &str,
+    hostname: &str,
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
+    let mut writer = Writer::new(out);
+    writer.bytes(b"{\"Version\":")?;
+    writer.decimal(version as usize)?;
+    writer.bytes(b",\"KeepAlive\":true,\"NodeKey\":")?;
+    writer.json_string(node_key)?;
+    writer.bytes(b",\"Stream\":true,\"OmitPeers\":false,\"Hostinfo\":{\"Hostname\":")?;
+    writer.json_string(hostname)?;
+    writer.bytes(b"}}")?;
+    Ok(writer.len)
+}
+
+async fn read_http1_headers<T: TlsTransport>(
+    transport: &mut T,
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
+    let mut len = 0usize;
+    while len < out.len() {
+        tls_read_exact(transport, &mut out[len..len + 1]).await?;
+        len += 1;
+        if len >= 4 && &out[len - 4..len] == b"\r\n\r\n" {
+            return Ok(len);
+        }
+    }
+    Err(ControlError::BufferTooSmall)
+}
+
+fn status_code(headers: &[u8]) -> Result<u16, ControlError> {
+    let line_end = headers
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .ok_or(ControlError::Http1)?;
+    let line = str::from_utf8(&headers[..line_end]).map_err(|_| ControlError::Http1)?;
+    let mut parts = line.split_ascii_whitespace();
+    let version = parts.next().ok_or(ControlError::Http1)?;
+    let code = parts.next().ok_or(ControlError::Http1)?;
+    if version != "HTTP/1.1" {
+        return Err(ControlError::Http1);
+    }
+    code.parse().map_err(|_| ControlError::Http1)
+}
+
+fn content_length(headers: &[u8]) -> Result<usize, ControlError> {
+    let text = str::from_utf8(headers).map_err(|_| ControlError::Http1)?;
+    for line in text.split("\r\n") {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            return value.trim().parse().map_err(|_| ControlError::Http1);
+        }
+    }
+    Err(ControlError::Http1)
+}
+
+fn valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 63
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn valid_device_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 63
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-'))
+}
+
+struct Writer<'a> {
+    out: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Writer<'a> {
+    fn new(out: &'a mut [u8]) -> Self {
+        Self { out, len: 0 }
+    }
+
+    fn byte(&mut self, byte: u8) -> Result<(), ControlError> {
+        *self
+            .out
+            .get_mut(self.len)
+            .ok_or(ControlError::BufferTooSmall)? = byte;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), ControlError> {
+        let end = self
+            .len
+            .checked_add(bytes.len())
+            .ok_or(ControlError::BufferTooSmall)?;
+        self.out
+            .get_mut(self.len..end)
+            .ok_or(ControlError::BufferTooSmall)?
+            .copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+
+    fn decimal(&mut self, mut value: usize) -> Result<(), ControlError> {
+        let mut digits = [0u8; 20];
+        let mut len = 0usize;
+        if value == 0 {
+            return self.byte(b'0');
+        }
+        while value != 0 {
+            digits[len] = b'0' + (value % 10) as u8;
+            len += 1;
+            value /= 10;
+        }
+        digits[..len].reverse();
+        self.bytes(&digits[..len])
+    }
+
+    fn json_string(&mut self, value: &str) -> Result<(), ControlError> {
+        self.byte(b'"')?;
+        for byte in value.bytes() {
+            match byte {
+                b'"' => self.bytes(br#"\""#)?,
+                b'\\' => self.bytes(br#"\\"#)?,
+                b'\n' => self.bytes(br#"\n"#)?,
+                b'\r' => self.bytes(br#"\r"#)?,
+                b'\t' => self.bytes(br#"\t"#)?,
+                0x00..=0x1f => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    self.bytes(b"\\u00")?;
+                    self.byte(HEX[(byte >> 4) as usize])?;
+                    self.byte(HEX[(byte & 0x0f) as usize])?;
+                }
+                _ => self.byte(byte)?,
+            }
+        }
+        self.byte(b'"')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_json_escapes_values_and_does_not_allocate() {
+        let mut out = [0u8; 512];
+        let len = build_registration_json(
+            130,
+            "nodekey:0011",
+            "runtime-credential-test\"x",
+            "sensor-1",
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let text = str::from_utf8(&out[..len]).unwrap();
+        assert!(text.contains("runtime-credential-test\\\"x"));
+        assert!(text.contains("\"Version\":130"));
+        assert!(!text.contains("tokio"));
+    }
+
+    #[test]
+    fn parses_strict_http1_metadata() {
+        let headers =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: 182\r\n\r\n";
+        assert_eq!(status_code(headers).unwrap(), 200);
+        assert_eq!(content_length(headers).unwrap(), 182);
+        assert_eq!(
+            status_code(b"HTTP/1.0 200 OK\r\n\r\n"),
+            Err(ControlError::Http1)
+        );
+    }
+
+    #[test]
+    fn map_request_does_not_claim_unsupported_features() {
+        let mut out = [0u8; 512];
+        let len = build_map_json(130, "nodekey:0011", "sensor-1", &mut out).unwrap();
+        let text = str::from_utf8(&out[..len]).unwrap();
+        assert!(text.contains("\"Stream\":true"));
+        assert!(text.contains("\"OmitPeers\":false"));
+        assert!(!text.contains("Endpoints"));
+        assert!(!text.contains("Compress"));
+    }
+}

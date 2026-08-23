@@ -1,0 +1,36 @@
+[package]
+name = "tailscale-embassy-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Experimental bounded no_std Tailscale protocol core for Embassy"
+publish = false
+
+[features]
+default = []
+# Convenience APIs may use alloc when an application already has an allocator.
+# The protocol implementation and all target checks run without this feature.
+alloc = []
+
+[dependencies]
+aead = { version = "=0.5.2", default-features = false }
+blake2 = { version = "=0.10.6", default-features = false }
+chacha20poly1305 = { version = "=0.10.1", default-features = false }
+crypto_box = { version = "=0.9.1", default-features = false, features = ["heapless", "salsa20"] }
+heapless = { version = "=0.9.3", default-features = false, features = ["serde"] }
+hkdf = { version = "=0.12.4", default-features = false }
+serde = { version = "=1.0.228", default-features = false, features = ["derive"] }
+serde-json-core = { version = "=0.6.0", default-features = false }
+wireguard-sans-io = { version = "=1.0.0", default-features = false }
+x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "=1.9.0", default-features = false, features = ["derive"] }
+
+[dev-dependencies]
+hex-literal = "=0.4.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[package.metadata.docs.rs]
+default-target = "thumbv7em-none-eabihf"
