@@ -2,9 +2,10 @@
 name = "tailscale-embassy-core"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.93"
 license = "MIT OR Apache-2.0"
 description = "Experimental bounded no_std Tailscale protocol core for Embassy"
+repository = "https://github.com/lukasa1993/tailscale-embassy-core"
 publish = false
 
 [features]
