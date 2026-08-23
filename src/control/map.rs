@@ -283,6 +283,17 @@ pub fn parse_map_response(json: &[u8]) -> Result<ControlMap, MapError> {
 /// unchanged.
 pub fn apply_map_response(current: &mut ControlMap, json: &[u8]) -> Result<MapEvent, MapError> {
     let raw = decode_raw_map(json)?;
+    apply_decoded_map_response(current, raw)
+}
+
+// Keep the serde decoder's large bounded visitor state out of the same stack
+// frame as the transactional ControlMap candidate. The two phases overlap in
+// data lifetime but do not need to overlap in compiler-reserved locals.
+#[inline(never)]
+fn apply_decoded_map_response(
+    current: &mut ControlMap,
+    raw: RawMap<'_>,
+) -> Result<MapEvent, MapError> {
     let ping_url = parse_ping_url(raw.ping_request.as_ref())?;
     if raw.keep_alive {
         return Ok(MapEvent::KeepAlive { ping_url });
