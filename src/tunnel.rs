@@ -176,6 +176,10 @@ impl FixedPeerTunnel {
         self.peer_addresses.contains(&address)
     }
 
+    fn matches_route(&self, route: &PeerRoute) -> bool {
+        self.peer_key == route.key && self.peer_addresses == route.addresses
+    }
+
     /// Create and encrypt one overlay UDP packet.
     ///
     /// When no session exists, the packet remains in the single bounded
@@ -533,18 +537,32 @@ impl<const MAX: usize, const ACTIVE: usize> TailnetRouter<MAX, ACTIVE> {
         })
     }
 
-    /// Rebuild routing and policy state from a newly authenticated map.
+    /// Applies newly authenticated routing and policy state.
     ///
-    /// Active WireGuard sessions are intentionally discarded so a node-key or
-    /// address change can never retain stale cryptographic state. The local IP
-    /// address must remain stable because the caller's IP stack is already
-    /// configured with it.
-    pub fn refreshed_from_map(&self, map: &ControlMap) -> Result<Self, RouterError> {
+    /// A WireGuard session is retained only when the peer node key and complete
+    /// address set are unchanged. Removed peers, rotated keys, and address
+    /// changes discard their session before the new map becomes visible. The
+    /// local IP address must remain stable because the caller's IP stack is
+    /// already configured with it.
+    pub fn refresh_from_map(&mut self, map: &ControlMap) -> Result<(), RouterError> {
         let refreshed = Self::from_map(&self.local_key, map)?;
         if refreshed.local_address != self.local_address {
             return Err(RouterError::LocalAddressChanged);
         }
-        Ok(refreshed)
+        self.active.retain(|tunnel| {
+            refreshed
+                .routes
+                .iter()
+                .any(|route| tunnel.matches_route(route))
+        });
+        self.routes = refreshed.routes;
+        self.packet_filter = refreshed.packet_filter;
+        self.poll_cursor = if self.active.is_empty() {
+            0
+        } else {
+            self.poll_cursor % self.active.len()
+        };
+        Ok(())
     }
 
     /// Assigned local tailnet IPv4 address.
@@ -992,26 +1010,45 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_refresh_replaces_routes_and_rejects_local_address_change() {
+    fn authenticated_refresh_preserves_only_exact_peer_sessions() {
         let local_key = NodePrivateKey::from_bytes([10u8; 32]);
         let initial = one_peer_map("100.64.0.10", ROUTER_NODE_A, "100.64.0.11");
-        let router = TailnetRouter::<2>::from_map(&local_key, &initial).unwrap();
+        let mut router = TailnetRouter::<2>::from_map(&local_key, &initial).unwrap();
+        let peer_key = NodePublicKey::parse(ROUTER_NODE_A).unwrap();
+        let active = router.activate(peer_key).unwrap();
+        let mut handshake = [0u8; WIREGUARD_BUFFER_SIZE];
+        active
+            .send_udp(
+                &TestClock,
+                &mut TestRng(7),
+                40_000,
+                80,
+                b"pending",
+                &mut handshake,
+            )
+            .unwrap();
+        assert_ne!(router.active[0].pending_len, 0);
+
+        let unchanged = one_peer_map("100.64.0.10", ROUTER_NODE_A, "100.64.0.11");
+        router.refresh_from_map(&unchanged).unwrap();
+        assert_eq!(router.active.len(), 1);
+        assert_ne!(router.active[0].pending_len, 0);
 
         let changed = one_peer_map("100.64.0.10", ROUTER_NODE_B, "100.64.0.12");
-        let refreshed = router.refreshed_from_map(&changed).unwrap();
+        router.refresh_from_map(&changed).unwrap();
         assert_eq!(
-            refreshed.peer_for_destination(Ipv4Addr::new(100, 64, 0, 12)),
+            router.peer_for_destination(Ipv4Addr::new(100, 64, 0, 12)),
             Some(NodePublicKey::parse(ROUTER_NODE_B).unwrap())
         );
         assert_eq!(
-            refreshed.peer_for_destination(Ipv4Addr::new(100, 64, 0, 11)),
+            router.peer_for_destination(Ipv4Addr::new(100, 64, 0, 11)),
             None
         );
-        assert!(refreshed.active.is_empty());
+        assert!(router.active.is_empty());
 
         let moved = one_peer_map("100.64.0.99", ROUTER_NODE_B, "100.64.0.12");
         assert_eq!(
-            refreshed.refreshed_from_map(&moved).unwrap_err(),
+            router.refresh_from_map(&moved).unwrap_err(),
             RouterError::LocalAddressChanged
         );
     }
