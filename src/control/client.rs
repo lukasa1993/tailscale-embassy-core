@@ -23,6 +23,94 @@ const CONTROL_PROLOGUE_PREFIX: &[u8] = b"Tailscale Control Protocol v";
 const CHALLENGE_MAGIC: [u8; 5] = [0xff, 0xff, 0xff, b'T', b'S'];
 const MAX_CHALLENGE: usize = 1024;
 
+/// Parsed target of an authenticated control-plane HTTPS ping callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlPingTarget<'a> {
+    /// DNS hostname authenticated by the TLS certificate.
+    pub hostname: &'a str,
+    /// HTTPS port, normally 443.
+    pub port: u16,
+    /// HTTP authority, including an explicit non-default port when present.
+    pub authority: &'a str,
+    /// Request target beginning with `/`, or an empty string for `/`.
+    pub request_target: &'a str,
+}
+
+/// Parse the bounded HTTPS URL carried in a control `PingRequest`.
+///
+/// Only certificate-authenticated DNS HTTPS endpoints are accepted. Userinfo,
+/// fragments, IPv6 literals, whitespace, and control characters are rejected.
+pub fn parse_control_ping_url(url: &str) -> Result<ControlPingTarget<'_>, ControlError> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(ControlError::Configuration)?;
+    let authority_end = rest
+        .find(|byte| matches!(byte, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let request_target = &rest[authority_end..];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+        || request_target.starts_with('#')
+        || request_target.contains('#')
+        || request_target
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(ControlError::Configuration);
+    }
+
+    let (hostname, port) = match authority.rsplit_once(':') {
+        Some((hostname, port)) => {
+            if hostname.contains(':') || port.is_empty() {
+                return Err(ControlError::Configuration);
+            }
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| ControlError::Configuration)?;
+            if port == 0 {
+                return Err(ControlError::Configuration);
+            }
+            (hostname, port)
+        }
+        None => (authority, 443),
+    };
+    if !valid_hostname(hostname) {
+        return Err(ControlError::Configuration);
+    }
+    Ok(ControlPingTarget {
+        hostname,
+        port,
+        authority,
+        request_target,
+    })
+}
+
+/// Answer a control-plane ping callback with a verified HTTPS `HEAD` request.
+///
+/// The transport is intentionally consumed: callers can reuse its backing
+/// buffers after this one-shot request completes or fails.
+pub async fn answer_control_ping_and_abort<K: TlsTransport>(
+    mut transport: K,
+    endpoint: Endpoint,
+    target: ControlPingTarget<'_>,
+    scratch: &mut [u8],
+) -> Result<(), ControlError> {
+    transport
+        .connect_verified(endpoint, target.hostname)
+        .await?;
+    let request_len = build_control_ping_request(target, scratch)?;
+    tls_write_all(&mut transport, &scratch[..request_len]).await?;
+    let header_len = read_http1_headers(&mut transport, scratch).await?;
+    let code = status_code(&scratch[..header_len])?;
+    if !(100..=599).contains(&code) {
+        return Err(ControlError::Http1);
+    }
+    Ok(())
+}
+
 /// Fetch and parse the control-plane Noise public key over verified TLS.
 ///
 /// This phase is separate so constrained callers can drop its TLS client
@@ -767,6 +855,26 @@ fn build_key_request(host: &str, version: u16, out: &mut [u8]) -> Result<usize, 
     Ok(writer.len)
 }
 
+fn build_control_ping_request(
+    target: ControlPingTarget<'_>,
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
+    let mut writer = Writer::new(out);
+    writer.bytes(b"HEAD ")?;
+    if target.request_target.is_empty() {
+        writer.byte(b'/')?;
+    } else if target.request_target.starts_with('?') {
+        writer.byte(b'/')?;
+        writer.bytes(target.request_target.as_bytes())?;
+    } else {
+        writer.bytes(target.request_target.as_bytes())?;
+    }
+    writer.bytes(b" HTTP/1.1\r\nHost: ")?;
+    writer.bytes(target.authority.as_bytes())?;
+    writer.bytes(b"\r\nConnection: close\r\n\r\n")?;
+    Ok(writer.len)
+}
+
 fn build_upgrade_request(
     host: &str,
     initiation: &[u8],
@@ -1109,5 +1217,52 @@ mod tests {
 
         let len = build_control_prologue(CAPABILITY_VERSION, &mut out).unwrap();
         assert_eq!(&out[..len], b"Tailscale Control Protocol v28");
+    }
+
+    #[test]
+    fn control_ping_url_and_head_request_are_bounded() {
+        let target =
+            parse_control_ping_url("https://controlplane.tailscale.com/machine/ping?id=abc")
+                .unwrap();
+        assert_eq!(target.hostname, "controlplane.tailscale.com");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.request_target, "/machine/ping?id=abc");
+
+        let mut out = [0u8; 256];
+        let len = build_control_ping_request(target, &mut out).unwrap();
+        assert_eq!(
+            &out[..len],
+            b"HEAD /machine/ping?id=abc HTTP/1.1\r\nHost: controlplane.tailscale.com\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn control_ping_url_handles_ports_and_rejects_unsafe_urls() {
+        let target = parse_control_ping_url("https://example.com:8443?nonce=1").unwrap();
+        assert_eq!(target.hostname, "example.com");
+        assert_eq!(target.port, 8443);
+
+        let mut out = [0u8; 128];
+        let len = build_control_ping_request(target, &mut out).unwrap();
+        assert!(
+            str::from_utf8(&out[..len])
+                .unwrap()
+                .starts_with("HEAD /?nonce=1 HTTP/1.1\r\nHost: example.com:8443\r\n")
+        );
+
+        for url in [
+            "http://example.com/ping",
+            "https://user@example.com/ping",
+            "https://example.com/ping#fragment",
+            "https://example.com/ping\r\nInjected: yes",
+            "https://[::1]/ping",
+            "https://example.com:0/ping",
+        ] {
+            assert_eq!(
+                parse_control_ping_url(url),
+                Err(ControlError::Configuration),
+                "accepted {url}"
+            );
+        }
     }
 }
