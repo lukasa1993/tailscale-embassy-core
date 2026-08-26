@@ -9,7 +9,7 @@ use core::net::Ipv4Addr;
 use crypto_box::aead::{AeadInPlace, heapless::Vec as AeadVec};
 use crypto_box::{PublicKey, SalsaBox, SecretKey};
 
-use crate::{DiscoPrivateKey, DiscoPublicKey, NodePublicKey, Rng};
+use crate::{DiscoPrivateKey, DiscoPublicKey, Endpoint, NodePublicKey, Rng};
 
 /// Tailscale's six-byte discovery wrapper marker (`TS` plus a speech emoji).
 pub const DISCO_MAGIC: [u8; 6] = [0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac];
@@ -123,6 +123,28 @@ impl DiscoSession {
         if derp_region == 0 {
             return Err(DiscoError::Message);
         }
+        self.build_pong(
+            destination,
+            tx_id,
+            Endpoint::new(Ipv4Addr::new(127, 3, 3, 40), derp_region),
+            rng,
+            out,
+        )
+    }
+
+    /// Build an authenticated Pong reporting the sender endpoint observed by
+    /// the receiving UDP socket.
+    pub fn build_pong<'a>(
+        &self,
+        destination: DiscoPublicKey,
+        tx_id: [u8; TX_ID_LEN],
+        observed_source: Endpoint,
+        rng: &mut impl Rng,
+        out: &'a mut [u8],
+    ) -> Result<&'a [u8], DiscoError> {
+        if observed_source.port == 0 {
+            return Err(DiscoError::Message);
+        }
         let mut nonce = [0u8; 24];
         rng.fill(&mut nonce).map_err(|_| DiscoError::Entropy)?;
         let mut sealed: AeadVec<u8, MAX_SEALED_MESSAGE> = AeadVec::new();
@@ -133,14 +155,14 @@ impl DiscoSession {
             .extend_from_slice(&tx_id)
             .map_err(|_| DiscoError::Length)?;
         // netip.Addr.As16 encodes IPv4 as an IPv4-mapped IPv6 address.
-        let mut derp_address = [0u8; 16];
-        derp_address[10..12].copy_from_slice(&[0xff, 0xff]);
-        derp_address[12..].copy_from_slice(&Ipv4Addr::new(127, 3, 3, 40).octets());
+        let mut observed_address = [0u8; 16];
+        observed_address[10..12].copy_from_slice(&[0xff, 0xff]);
+        observed_address[12..].copy_from_slice(&observed_source.address.octets());
         sealed
-            .extend_from_slice(&derp_address)
+            .extend_from_slice(&observed_address)
             .map_err(|_| DiscoError::Length)?;
         sealed
-            .extend_from_slice(&derp_region.to_be_bytes())
+            .extend_from_slice(&observed_source.port.to_be_bytes())
             .map_err(|_| DiscoError::Length)?;
         let cipher = SalsaBox::new(
             &PublicKey::from(*destination.as_bytes()),
@@ -248,5 +270,33 @@ mod tests {
         assert_eq!(plaintext[0], PONG_TYPE);
         assert_eq!(&plaintext[2..14], &tx_id);
         assert_eq!(&plaintext[30..32], &12u16.to_be_bytes());
+    }
+
+    #[test]
+    fn direct_pong_reports_observed_udp_source() {
+        let mut rng = TestRng(1);
+        let local = DiscoPrivateKey::generate(&mut rng).unwrap();
+        let peer = DiscoPrivateKey::generate(&mut rng).unwrap();
+        let session = DiscoSession::new(local);
+        let tx_id = [8; 12];
+        let observed = Endpoint::new(Ipv4Addr::new(192, 0, 2, 44), 41641);
+        let mut pong = [0u8; 256];
+        let pong = session
+            .build_pong(peer.public(), tx_id, observed, &mut rng, &mut pong)
+            .unwrap();
+
+        let nonce: [u8; 24] = pong[38..62].try_into().unwrap();
+        let mut plaintext: AeadVec<u8, 128> = AeadVec::new();
+        plaintext.extend_from_slice(&pong[62..]).unwrap();
+        SalsaBox::new(
+            &PublicKey::from(*session.public().as_bytes()),
+            &SecretKey::from(*peer.storage_bytes()),
+        )
+        .decrypt_in_place((&nonce).into(), &[], &mut plaintext)
+        .unwrap();
+        assert_eq!(plaintext[0], PONG_TYPE);
+        assert_eq!(&plaintext[2..14], &tx_id);
+        assert_eq!(&plaintext[26..30], &observed.address.octets());
+        assert_eq!(&plaintext[30..32], &observed.port.to_be_bytes());
     }
 }

@@ -6,9 +6,9 @@ mod map;
 mod noise;
 
 pub use client::{
-    ControlClient, ControlConfig, ControlError, ControlPingTarget, MIN_HTTP_SCRATCH,
-    answer_control_ping_and_abort, fetch_control_key, fetch_control_key_and_abort,
-    parse_control_ping_url,
+    ControlClient, ControlConfig, ControlError, ControlPingTarget, MAX_CONTROL_ENDPOINTS,
+    MIN_HTTP_SCRATCH, answer_control_ping_and_abort, fetch_control_key,
+    fetch_control_key_and_abort, parse_control_ping_url,
 };
 pub use h2::{H2_FRAME_HEADER_LEN, H2Error, H2FrameHeader, encode_request_headers};
 pub use map::{

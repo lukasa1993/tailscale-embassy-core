@@ -2,6 +2,7 @@
 
 use core::str;
 
+use heapless::{String, Vec};
 use serde::Serialize;
 
 use crate::control::h2::{CLIENT_PREFACE, H2_FRAME_HEADER_LEN, H2FrameHeader};
@@ -19,6 +20,9 @@ use crate::{
 
 /// Minimum scratch space for HTTP headers, request JSON, and HPACK blocks.
 pub const MIN_HTTP_SCRATCH: usize = 2048;
+/// Maximum underlay UDP endpoints advertised by this bounded client.
+pub const MAX_CONTROL_ENDPOINTS: usize = 4;
+const MAX_CONTROL_ENDPOINT_TEXT: usize = 21;
 const CONTROL_PROLOGUE_PREFIX: &[u8] = b"Tailscale Control Protocol v";
 const CHALLENGE_MAGIC: [u8; 5] = [0xff, 0xff, 0xff, b'T', b'S'];
 const MAX_CHALLENGE: usize = 1024;
@@ -44,9 +48,7 @@ pub fn parse_control_ping_url(url: &str) -> Result<ControlPingTarget<'_>, Contro
     let rest = url
         .strip_prefix("https://")
         .ok_or(ControlError::Configuration)?;
-    let authority_end = rest
-        .find(|byte| matches!(byte, '/' | '?' | '#'))
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let request_target = &rest[authority_end..];
     if authority.is_empty()
@@ -424,6 +426,16 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
 
     /// Start the long-lived map request. Only one map stream may be active.
     pub async fn start_map(&mut self, scratch: &mut [u8]) -> Result<(), ControlError> {
+        self.start_map_with_endpoints(scratch, &[]).await
+    }
+
+    /// Start the long-lived map request while advertising bounded IPv4 UDP
+    /// endpoints on which this node is already listening.
+    pub async fn start_map_with_endpoints(
+        &mut self,
+        scratch: &mut [u8],
+        endpoints: &[Endpoint],
+    ) -> Result<(), ControlError> {
         if self.map_stream_id.is_some() || scratch.len() < MIN_HTTP_SCRATCH {
             return Err(ControlError::Configuration);
         }
@@ -433,6 +445,7 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
             self.disco_key(),
             &self.device_hostname,
             self.preferred_derp,
+            endpoints,
             scratch,
         )?;
         let mut hpack = [0u8; 512];
@@ -456,6 +469,18 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
         scratch: &mut [u8],
         response: &mut [u8],
     ) -> Result<(), ControlError> {
+        self.update_endpoints(region, &[], scratch, response).await
+    }
+
+    /// Report the active DERP region and bounded IPv4 UDP endpoints before
+    /// starting the long-lived map stream.
+    pub async fn update_endpoints(
+        &mut self,
+        region: u16,
+        endpoints: &[Endpoint],
+        scratch: &mut [u8],
+        response: &mut [u8],
+    ) -> Result<(), ControlError> {
         if self.map_stream_id.is_some()
             || region == 0
             || scratch.len() < MIN_HTTP_SCRATCH
@@ -469,6 +494,7 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
             self.disco_key(),
             &self.device_hostname,
             region,
+            endpoints,
             scratch,
         )?;
         let hpack_len = 512.min(response.len());
@@ -705,7 +731,7 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
                     }
                     return Ok(());
                 }
-                if header.length % 6 != 0 {
+                if !header.length.is_multiple_of(6) {
                     return Err(ControlError::H2(H2Error::Unsupported));
                 }
                 self.discard(header.length).await?;
@@ -947,7 +973,7 @@ struct MapRequest<'a> {
     keep_alive: bool,
     node_key: &'a str,
     disco_key: &'a str,
-    endpoints: &'a [&'a str],
+    endpoints: &'a [String<MAX_CONTROL_ENDPOINT_TEXT>],
     stream: bool,
     omit_peers: bool,
     hostinfo: HostinfoRequest<'a>,
@@ -983,17 +1009,17 @@ fn build_map_json(
     disco_key: &str,
     hostname: &str,
     preferred_derp: u16,
+    endpoints: &[Endpoint],
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
+    let endpoints = encode_endpoints(endpoints)?;
     serialize_json(
         &MapRequest {
             version,
             keep_alive: true,
             node_key,
             disco_key,
-            // Capability 28's field did not use `omitempty`; an explicit
-            // empty list advertises DERP-only operation.
-            endpoints: &[],
+            endpoints: &endpoints,
             stream: true,
             omit_peers: false,
             hostinfo: HostinfoRequest::new(node_key, hostname, preferred_derp),
@@ -1008,21 +1034,67 @@ fn build_endpoint_update_json(
     disco_key: &str,
     hostname: &str,
     preferred_derp: u16,
+    endpoints: &[Endpoint],
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
+    let endpoints = encode_endpoints(endpoints)?;
     serialize_json(
         &MapRequest {
             version,
             keep_alive: true,
             node_key,
             disco_key,
-            endpoints: &[],
+            endpoints: &endpoints,
             stream: false,
             omit_peers: true,
             hostinfo: HostinfoRequest::new(node_key, hostname, preferred_derp),
         },
         out,
     )
+}
+
+fn encode_endpoints(
+    endpoints: &[Endpoint],
+) -> Result<Vec<String<MAX_CONTROL_ENDPOINT_TEXT>, MAX_CONTROL_ENDPOINTS>, ControlError> {
+    let mut encoded = Vec::new();
+    for endpoint in endpoints {
+        if endpoint.port == 0 {
+            return Err(ControlError::Configuration);
+        }
+        let mut text = String::new();
+        let octets = endpoint.address.octets();
+        for (index, octet) in octets.into_iter().enumerate() {
+            if index != 0 {
+                text.push('.').map_err(|_| ControlError::Configuration)?;
+            }
+            push_decimal(&mut text, octet as usize)?;
+        }
+        text.push(':').map_err(|_| ControlError::Configuration)?;
+        push_decimal(&mut text, endpoint.port as usize)?;
+        encoded
+            .push(text)
+            .map_err(|_| ControlError::Configuration)?;
+    }
+    Ok(encoded)
+}
+
+fn push_decimal<const N: usize>(out: &mut String<N>, mut value: usize) -> Result<(), ControlError> {
+    let mut digits = [0u8; 20];
+    let mut length = 0usize;
+    if value == 0 {
+        return out.push('0').map_err(|_| ControlError::Configuration);
+    }
+    while value != 0 {
+        digits[length] = b'0' + (value % 10) as u8;
+        length += 1;
+        value /= 10;
+    }
+    while length != 0 {
+        length -= 1;
+        out.push(digits[length] as char)
+            .map_err(|_| ControlError::Configuration)?;
+    }
+    Ok(())
 }
 
 async fn read_http1_headers<T: TlsTransport>(
@@ -1174,6 +1246,7 @@ mod tests {
             "discokey:2233",
             "sensor-1",
             12,
+            &[],
             &mut out,
         )
         .unwrap();
@@ -1196,6 +1269,7 @@ mod tests {
             "discokey:2233",
             "sensor-1",
             12,
+            &[],
             &mut out,
         )
         .unwrap();
@@ -1205,6 +1279,37 @@ mod tests {
         assert!(text.contains("\"Stream\":false"));
         assert!(!text.contains("100."));
         assert!(text.contains("\"Endpoints\":[]"));
+    }
+
+    #[test]
+    fn map_request_advertises_bounded_ipv4_udp_endpoints() {
+        let endpoints = [
+            Endpoint::new(core::net::Ipv4Addr::new(192, 168, 19, 58), 41641),
+            Endpoint::new(core::net::Ipv4Addr::new(203, 0, 113, 9), 65535),
+        ];
+        let mut out = [0u8; 512];
+        let len = build_map_json(
+            CAPABILITY_VERSION,
+            "nodekey:0011",
+            "discokey:2233",
+            "sensor-1",
+            12,
+            &endpoints,
+            &mut out,
+        )
+        .unwrap();
+        let text = str::from_utf8(&out[..len]).unwrap();
+        assert!(text.contains("\"Endpoints\":[\"192.168.19.58:41641\",\"203.0.113.9:65535\"]"));
+        assert_eq!(
+            encode_endpoints(&[
+                Endpoint::new(core::net::Ipv4Addr::LOCALHOST, 1),
+                Endpoint::new(core::net::Ipv4Addr::LOCALHOST, 2),
+                Endpoint::new(core::net::Ipv4Addr::LOCALHOST, 3),
+                Endpoint::new(core::net::Ipv4Addr::LOCALHOST, 4),
+                Endpoint::new(core::net::Ipv4Addr::LOCALHOST, 5),
+            ]),
+            Err(ControlError::Configuration)
+        );
     }
 
     #[test]

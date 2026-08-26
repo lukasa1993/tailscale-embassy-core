@@ -497,21 +497,20 @@ fn select_derp(
 
     if home_region != 0 {
         for region in &derp_map.regions.0 {
-            if region.region_id == home_region {
-                if let Some(node) = &region.nodes.0 {
-                    if let Some(node) = parse_derp_node(region.region_id, node)? {
-                        return Ok(Some(node));
-                    }
-                }
+            if region.region_id == home_region
+                && let Some(node) = &region.nodes.0
+                && let Some(node) = parse_derp_node(region.region_id, node)?
+            {
+                return Ok(Some(node));
             }
         }
     }
 
     for region in &derp_map.regions.0 {
-        if let Some(node) = &region.nodes.0 {
-            if let Some(node) = parse_derp_node(region.region_id, node)? {
-                return Ok(Some(node));
-            }
+        if let Some(node) = &region.nodes.0
+            && let Some(node) = parse_derp_node(region.region_id, node)?
+        {
+            return Ok(Some(node));
         }
     }
     Ok(None)
