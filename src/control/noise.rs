@@ -312,6 +312,24 @@ struct RecordCipher {
     next_nonce: u64,
 }
 
+#[cfg(test)]
+pub(crate) fn test_session(tx_key: [u8; 32], rx_key: [u8; 32]) -> NoiseSession {
+    NoiseSession {
+        initiator_to_responder: tx_key,
+        responder_to_initiator: rx_key,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_test_record(key: [u8; 32], cleartext: &[u8]) -> std::vec::Vec<u8> {
+    let mut wire = std::vec![0u8; MAX_MESSAGE_SIZE];
+    let len = RecordCipher::new(key)
+        .encrypt(cleartext, &mut wire)
+        .expect("bounded test cleartext must encrypt");
+    wire.truncate(len);
+    wire
+}
+
 impl RecordCipher {
     fn new(key: [u8; 32]) -> Self {
         Self {
