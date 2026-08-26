@@ -1,5 +1,6 @@
 //! Async TS2021 registration and map-stream orchestration.
 
+use core::fmt::Write as _;
 use core::str;
 
 use heapless::{String, Vec};
@@ -436,9 +437,7 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
         scratch: &mut [u8],
         endpoints: &[Endpoint],
     ) -> Result<(), ControlError> {
-        if self.map_stream_id.is_some() || scratch.len() < MIN_HTTP_SCRATCH {
-            return Err(ControlError::Configuration);
-        }
+        validate_map_start(self.map_stream_id.is_some(), scratch.len())?;
         let body_len = build_map_json(
             CAPABILITY_VERSION,
             self.node_key(),
@@ -481,13 +480,12 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
         scratch: &mut [u8],
         response: &mut [u8],
     ) -> Result<(), ControlError> {
-        if self.map_stream_id.is_some()
-            || region == 0
-            || scratch.len() < MIN_HTTP_SCRATCH
-            || response.len() < 512
-        {
-            return Err(ControlError::Configuration);
-        }
+        validate_endpoint_update(
+            self.map_stream_id.is_some(),
+            region,
+            scratch.len(),
+            response.len(),
+        )?;
         let body_len = build_endpoint_update_json(
             CAPABILITY_VERSION,
             self.node_key(),
@@ -864,6 +862,25 @@ impl<T: TlsTransport, B: ControlNoiseBuffers> ControlClient<T, B> {
     }
 }
 
+fn validate_map_start(map_active: bool, scratch_len: usize) -> Result<(), ControlError> {
+    if map_active || scratch_len < MIN_HTTP_SCRATCH {
+        return Err(ControlError::Configuration);
+    }
+    Ok(())
+}
+
+fn validate_endpoint_update(
+    map_active: bool,
+    region: u16,
+    scratch_len: usize,
+    response_len: usize,
+) -> Result<(), ControlError> {
+    if map_active || region == 0 || scratch_len < MIN_HTTP_SCRATCH || response_len < 512 {
+        return Err(ControlError::Configuration);
+    }
+    Ok(())
+}
+
 fn build_control_prologue(version: u16, out: &mut [u8]) -> Result<usize, ControlError> {
     let mut writer = Writer::new(out);
     writer.bytes(CONTROL_PROLOGUE_PREFIX)?;
@@ -1012,18 +1029,14 @@ fn build_map_json(
     endpoints: &[Endpoint],
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
-    let endpoints = encode_endpoints(endpoints)?;
-    serialize_json(
-        &MapRequest {
-            version,
-            keep_alive: true,
-            node_key,
-            disco_key,
-            endpoints: &endpoints,
-            stream: true,
-            omit_peers: false,
-            hostinfo: HostinfoRequest::new(node_key, hostname, preferred_derp),
-        },
+    build_map_request_json(
+        version,
+        node_key,
+        disco_key,
+        hostname,
+        preferred_derp,
+        endpoints,
+        MapRequestKind::Streaming,
         out,
     )
 }
@@ -1037,7 +1050,40 @@ fn build_endpoint_update_json(
     endpoints: &[Endpoint],
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
+    build_map_request_json(
+        version,
+        node_key,
+        disco_key,
+        hostname,
+        preferred_derp,
+        endpoints,
+        MapRequestKind::EndpointUpdate,
+        out,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum MapRequestKind {
+    Streaming,
+    EndpointUpdate,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_map_request_json(
+    version: u16,
+    node_key: &str,
+    disco_key: &str,
+    hostname: &str,
+    preferred_derp: u16,
+    endpoints: &[Endpoint],
+    kind: MapRequestKind,
+    out: &mut [u8],
+) -> Result<usize, ControlError> {
     let endpoints = encode_endpoints(endpoints)?;
+    let (stream, omit_peers) = match kind {
+        MapRequestKind::Streaming => (true, false),
+        MapRequestKind::EndpointUpdate => (false, true),
+    };
     serialize_json(
         &MapRequest {
             version,
@@ -1045,8 +1091,8 @@ fn build_endpoint_update_json(
             node_key,
             disco_key,
             endpoints: &endpoints,
-            stream: false,
-            omit_peers: true,
+            stream,
+            omit_peers,
             hostinfo: HostinfoRequest::new(node_key, hostname, preferred_derp),
         },
         out,
@@ -1062,39 +1108,13 @@ fn encode_endpoints(
             return Err(ControlError::Configuration);
         }
         let mut text = String::new();
-        let octets = endpoint.address.octets();
-        for (index, octet) in octets.into_iter().enumerate() {
-            if index != 0 {
-                text.push('.').map_err(|_| ControlError::Configuration)?;
-            }
-            push_decimal(&mut text, octet as usize)?;
-        }
-        text.push(':').map_err(|_| ControlError::Configuration)?;
-        push_decimal(&mut text, endpoint.port as usize)?;
+        write!(&mut text, "{}:{}", endpoint.address, endpoint.port)
+            .map_err(|_| ControlError::Configuration)?;
         encoded
             .push(text)
             .map_err(|_| ControlError::Configuration)?;
     }
     Ok(encoded)
-}
-
-fn push_decimal<const N: usize>(out: &mut String<N>, mut value: usize) -> Result<(), ControlError> {
-    let mut digits = [0u8; 20];
-    let mut length = 0usize;
-    if value == 0 {
-        return out.push('0').map_err(|_| ControlError::Configuration);
-    }
-    while value != 0 {
-        digits[length] = b'0' + (value % 10) as u8;
-        length += 1;
-        value /= 10;
-    }
-    while length != 0 {
-        length -= 1;
-        out.push(digits[length] as char)
-            .map_err(|_| ControlError::Configuration)?;
-    }
-    Ok(())
 }
 
 async fn read_http1_headers<T: TlsTransport>(
@@ -1253,6 +1273,7 @@ mod tests {
         let text = str::from_utf8(&out[..len]).unwrap();
         assert!(text.contains("\"Stream\":true"));
         assert!(text.contains("\"OmitPeers\":false"));
+        assert!(text.contains("\"KeepAlive\":true"));
         assert!(text.contains("\"PreferredDERP\":12"));
         assert!(text.contains("\"Endpoints\":[]"));
         assert!(text.contains("\"DiscoKey\":\"discokey:2233\""));
@@ -1277,6 +1298,7 @@ mod tests {
         assert!(text.contains("\"PreferredDERP\":12"));
         assert!(text.contains("\"OmitPeers\":true"));
         assert!(text.contains("\"Stream\":false"));
+        assert!(text.contains("\"KeepAlive\":true"));
         assert!(!text.contains("100."));
         assert!(text.contains("\"Endpoints\":[]"));
     }
@@ -1310,6 +1332,36 @@ mod tests {
             ]),
             Err(ControlError::Configuration)
         );
+        assert_eq!(
+            encode_endpoints(&[Endpoint::new(core::net::Ipv4Addr::LOCALHOST, 0)]),
+            Err(ControlError::Configuration)
+        );
+    }
+
+    #[test]
+    fn map_request_state_guards_accept_only_exact_valid_boundaries() {
+        assert_eq!(validate_map_start(false, MIN_HTTP_SCRATCH), Ok(()));
+        assert_eq!(
+            validate_map_start(true, MIN_HTTP_SCRATCH),
+            Err(ControlError::Configuration)
+        );
+        assert_eq!(
+            validate_map_start(false, MIN_HTTP_SCRATCH - 1),
+            Err(ControlError::Configuration)
+        );
+
+        assert_eq!(
+            validate_endpoint_update(false, 1, MIN_HTTP_SCRATCH, 512),
+            Ok(())
+        );
+        for result in [
+            validate_endpoint_update(true, 1, MIN_HTTP_SCRATCH, 512),
+            validate_endpoint_update(false, 0, MIN_HTTP_SCRATCH, 512),
+            validate_endpoint_update(false, 1, MIN_HTTP_SCRATCH - 1, 512),
+            validate_endpoint_update(false, 1, MIN_HTTP_SCRATCH, 511),
+        ] {
+            assert_eq!(result, Err(ControlError::Configuration));
+        }
     }
 
     #[test]

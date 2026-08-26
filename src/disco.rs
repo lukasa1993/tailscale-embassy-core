@@ -19,6 +19,7 @@ const MESSAGE_HEADER_LEN: usize = 2;
 const PING_TYPE: u8 = 0x01;
 const PONG_TYPE: u8 = 0x02;
 const TX_ID_LEN: usize = 12;
+const PONG_MESSAGE_LEN: usize = MESSAGE_HEADER_LEN + TX_ID_LEN + 16 + 2;
 const MAX_SEALED_MESSAGE: usize = 1536;
 
 /// Discovery framing, authentication, or capacity failure.
@@ -64,51 +65,29 @@ impl DiscoSession {
 
     /// Authenticate and parse one wrapped discovery Ping.
     pub fn receive_ping(&self, packet: &[u8]) -> Result<DiscoPing, DiscoError> {
-        if !looks_like_disco(packet)
-            || packet.len() < DISCO_HEADER_LEN + BOX_TAG_LEN + MESSAGE_HEADER_LEN + TX_ID_LEN
-        {
-            return Err(DiscoError::Length);
-        }
-        let source = DiscoPublicKey::from_bytes(
-            packet[DISCO_MAGIC.len()..DISCO_MAGIC.len() + 32]
-                .try_into()
-                .map_err(|_| DiscoError::Length)?,
-        );
-        let nonce: [u8; 24] = packet[DISCO_MAGIC.len() + 32..DISCO_HEADER_LEN]
-            .try_into()
-            .map_err(|_| DiscoError::Length)?;
-        let mut plaintext: AeadVec<u8, MAX_SEALED_MESSAGE> = AeadVec::new();
+        let (source, nonce, sealed) = split_wrapper(packet)?;
+        let plaintext = self.open(source, &nonce, sealed)?;
+        parse_ping(source, &plaintext)
+    }
+
+    fn open(
+        &self,
+        source: DiscoPublicKey,
+        nonce: &[u8; 24],
+        sealed: &[u8],
+    ) -> Result<AeadVec<u8, MAX_SEALED_MESSAGE>, DiscoError> {
+        let mut plaintext = AeadVec::new();
         plaintext
-            .extend_from_slice(&packet[DISCO_HEADER_LEN..])
+            .extend_from_slice(sealed)
             .map_err(|_| DiscoError::Length)?;
         let cipher = SalsaBox::new(
             &PublicKey::from(*source.as_bytes()),
             &SecretKey::from(*self.private.storage_bytes()),
         );
         cipher
-            .decrypt_in_place((&nonce).into(), &[], &mut plaintext)
+            .decrypt_in_place(nonce.into(), &[], &mut plaintext)
             .map_err(|_| DiscoError::Crypto)?;
-        if plaintext.len() < MESSAGE_HEADER_LEN + TX_ID_LEN || plaintext[0] != PING_TYPE {
-            return Err(DiscoError::Message);
-        }
-        let tx_id = plaintext[MESSAGE_HEADER_LEN..MESSAGE_HEADER_LEN + TX_ID_LEN]
-            .try_into()
-            .map_err(|_| DiscoError::Length)?;
-        let node_start = MESSAGE_HEADER_LEN + TX_ID_LEN;
-        let node_key = if plaintext.len() >= node_start + 32 {
-            Some(NodePublicKey::from_bytes(
-                plaintext[node_start..node_start + 32]
-                    .try_into()
-                    .map_err(|_| DiscoError::Length)?,
-            ))
-        } else {
-            None
-        };
-        Ok(DiscoPing {
-            source,
-            tx_id,
-            node_key,
-        })
+        Ok(plaintext)
     }
 
     /// Build an authenticated Pong for delivery through one DERP region.
@@ -147,34 +126,10 @@ impl DiscoSession {
         }
         let mut nonce = [0u8; 24];
         rng.fill(&mut nonce).map_err(|_| DiscoError::Entropy)?;
-        let mut sealed: AeadVec<u8, MAX_SEALED_MESSAGE> = AeadVec::new();
-        sealed
-            .extend_from_slice(&[PONG_TYPE, 0])
-            .map_err(|_| DiscoError::Length)?;
-        sealed
-            .extend_from_slice(&tx_id)
-            .map_err(|_| DiscoError::Length)?;
-        // netip.Addr.As16 encodes IPv4 as an IPv4-mapped IPv6 address.
-        let mut observed_address = [0u8; 16];
-        observed_address[10..12].copy_from_slice(&[0xff, 0xff]);
-        observed_address[12..].copy_from_slice(&observed_source.address.octets());
-        sealed
-            .extend_from_slice(&observed_address)
-            .map_err(|_| DiscoError::Length)?;
-        sealed
-            .extend_from_slice(&observed_source.port.to_be_bytes())
-            .map_err(|_| DiscoError::Length)?;
-        let cipher = SalsaBox::new(
-            &PublicKey::from(*destination.as_bytes()),
-            &SecretKey::from(*self.private.storage_bytes()),
-        );
-        cipher
-            .encrypt_in_place((&nonce).into(), &[], &mut sealed)
-            .map_err(|_| DiscoError::Crypto)?;
+        let message = pong_message(tx_id, observed_source);
+        let sealed = self.seal(destination, &nonce, &message)?;
 
-        let total = DISCO_HEADER_LEN
-            .checked_add(sealed.len())
-            .ok_or(DiscoError::Length)?;
+        let total = DISCO_HEADER_LEN + sealed.len();
         if out.len() < total {
             return Err(DiscoError::Length);
         }
@@ -184,6 +139,76 @@ impl DiscoSession {
         out[DISCO_HEADER_LEN..total].copy_from_slice(&sealed);
         Ok(&out[..total])
     }
+
+    fn seal(
+        &self,
+        destination: DiscoPublicKey,
+        nonce: &[u8; 24],
+        message: &[u8],
+    ) -> Result<AeadVec<u8, MAX_SEALED_MESSAGE>, DiscoError> {
+        let mut sealed = AeadVec::new();
+        sealed
+            .extend_from_slice(message)
+            .map_err(|_| DiscoError::Length)?;
+        SalsaBox::new(
+            &PublicKey::from(*destination.as_bytes()),
+            &SecretKey::from(*self.private.storage_bytes()),
+        )
+        .encrypt_in_place(nonce.into(), &[], &mut sealed)
+        .map_err(|_| DiscoError::Crypto)?;
+        Ok(sealed)
+    }
+}
+
+fn split_wrapper(packet: &[u8]) -> Result<(DiscoPublicKey, [u8; 24], &[u8]), DiscoError> {
+    if !looks_like_disco(packet)
+        || packet.len() < DISCO_HEADER_LEN + BOX_TAG_LEN + MESSAGE_HEADER_LEN + TX_ID_LEN
+    {
+        return Err(DiscoError::Length);
+    }
+    let mut source = [0; 32];
+    source.copy_from_slice(&packet[DISCO_MAGIC.len()..DISCO_MAGIC.len() + 32]);
+    let mut nonce = [0; 24];
+    nonce.copy_from_slice(&packet[DISCO_MAGIC.len() + 32..DISCO_HEADER_LEN]);
+    Ok((
+        DiscoPublicKey::from_bytes(source),
+        nonce,
+        &packet[DISCO_HEADER_LEN..],
+    ))
+}
+
+fn parse_ping(source: DiscoPublicKey, plaintext: &[u8]) -> Result<DiscoPing, DiscoError> {
+    if plaintext.len() < MESSAGE_HEADER_LEN + TX_ID_LEN || plaintext[0] != PING_TYPE {
+        return Err(DiscoError::Message);
+    }
+    let mut tx_id = [0; TX_ID_LEN];
+    tx_id.copy_from_slice(&plaintext[MESSAGE_HEADER_LEN..MESSAGE_HEADER_LEN + TX_ID_LEN]);
+    let node_start = MESSAGE_HEADER_LEN + TX_ID_LEN;
+    let node_key = if plaintext.len() >= node_start + 32 {
+        let mut node = [0; 32];
+        node.copy_from_slice(&plaintext[node_start..node_start + 32]);
+        Some(NodePublicKey::from_bytes(node))
+    } else {
+        None
+    };
+    Ok(DiscoPing {
+        source,
+        tx_id,
+        node_key,
+    })
+}
+
+fn pong_message(tx_id: [u8; TX_ID_LEN], observed_source: Endpoint) -> [u8; PONG_MESSAGE_LEN] {
+    let mut message = [0; PONG_MESSAGE_LEN];
+    message[0] = PONG_TYPE;
+    message[MESSAGE_HEADER_LEN..MESSAGE_HEADER_LEN + TX_ID_LEN].copy_from_slice(&tx_id);
+    // netip.Addr.As16 encodes IPv4 as an IPv4-mapped IPv6 address.
+    let address_start = MESSAGE_HEADER_LEN + TX_ID_LEN;
+    message[address_start + 10..address_start + 12].copy_from_slice(&[0xff, 0xff]);
+    message[address_start + 12..address_start + 16]
+        .copy_from_slice(&observed_source.address.octets());
+    message[address_start + 16..].copy_from_slice(&observed_source.port.to_be_bytes());
+    message
 }
 
 /// Return whether a datagram has the complete fixed discovery wrapper header.
@@ -205,6 +230,14 @@ mod tests {
                 self.0 = self.0.wrapping_add(1);
             }
             Ok(())
+        }
+    }
+
+    struct FailingRng;
+
+    impl Rng for FailingRng {
+        fn fill(&mut self, _out: &mut [u8]) -> Result<(), RngError> {
+            Err(RngError)
         }
     }
 
@@ -298,5 +331,78 @@ mod tests {
         assert_eq!(&plaintext[2..14], &tx_id);
         assert_eq!(&plaintext[26..30], &observed.address.octets());
         assert_eq!(&plaintext[30..32], &observed.port.to_be_bytes());
+    }
+
+    #[test]
+    fn pong_rejects_invalid_endpoint_entropy_and_capacity() {
+        let mut rng = TestRng(1);
+        let local = DiscoPrivateKey::generate(&mut rng).unwrap();
+        let peer = DiscoPrivateKey::generate(&mut rng).unwrap();
+        let session = DiscoSession::new(local);
+        let destination = peer.public();
+        let tx_id = [8; TX_ID_LEN];
+        let valid = Endpoint::new(Ipv4Addr::new(192, 0, 2, 44), 41641);
+        let mut out = [0u8; 256];
+
+        assert_eq!(
+            session.build_derp_pong(destination, tx_id, 0, &mut rng, &mut out),
+            Err(DiscoError::Message)
+        );
+        assert_eq!(
+            session.build_pong(
+                destination,
+                tx_id,
+                Endpoint::new(valid.address, 0),
+                &mut rng,
+                &mut out,
+            ),
+            Err(DiscoError::Message)
+        );
+        assert_eq!(
+            session.build_pong(destination, tx_id, valid, &mut FailingRng, &mut out),
+            Err(DiscoError::Entropy)
+        );
+        assert_eq!(
+            session.build_pong(destination, tx_id, valid, &mut rng, &mut [0; 1]),
+            Err(DiscoError::Length)
+        );
+    }
+
+    #[test]
+    fn wrapper_and_ping_boundaries_fail_closed() {
+        let minimum = DISCO_HEADER_LEN + BOX_TAG_LEN + MESSAGE_HEADER_LEN + TX_ID_LEN;
+        let mut packet = [0u8; 128];
+        packet[..DISCO_MAGIC.len()].copy_from_slice(&DISCO_MAGIC);
+        assert!(split_wrapper(&packet[..minimum]).is_ok());
+        assert_eq!(
+            split_wrapper(&packet[..minimum - 1]),
+            Err(DiscoError::Length)
+        );
+
+        packet[0] ^= 1;
+        assert_eq!(split_wrapper(&packet), Err(DiscoError::Length));
+        assert!(!looks_like_disco(&packet));
+        assert!(!looks_like_disco(&DISCO_MAGIC));
+
+        let source = DiscoPublicKey::from_bytes([1; 32]);
+        assert_eq!(
+            parse_ping(source, &[PING_TYPE; MESSAGE_HEADER_LEN + TX_ID_LEN - 1]),
+            Err(DiscoError::Message)
+        );
+        let mut wrong_type = [0; MESSAGE_HEADER_LEN + TX_ID_LEN];
+        wrong_type[0] = PONG_TYPE;
+        assert_eq!(parse_ping(source, &wrong_type), Err(DiscoError::Message));
+
+        let mut minimal = [0; MESSAGE_HEADER_LEN + TX_ID_LEN];
+        minimal[0] = PING_TYPE;
+        minimal[MESSAGE_HEADER_LEN..].fill(7);
+        assert_eq!(
+            parse_ping(source, &minimal),
+            Ok(DiscoPing {
+                source,
+                tx_id: [7; TX_ID_LEN],
+                node_key: None,
+            })
+        );
     }
 }
