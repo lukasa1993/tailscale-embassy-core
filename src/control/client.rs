@@ -1211,7 +1211,7 @@ fn build_upgrade_request(
     out: &mut [u8],
 ) -> Result<usize, ControlError> {
     let mut writer = Writer::new(out);
-    writer.bytes(b"GET /ts2021 HTTP/1.1\r\nHost: ")?;
+    writer.bytes(b"POST /ts2021 HTTP/1.1\r\nHost: ")?;
     writer.bytes(host.as_bytes())?;
     writer.bytes(b"\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: ")?;
     writer.bytes(initiation)?;
@@ -2316,7 +2316,7 @@ mod tests {
         let len = build_upgrade_request("control.example.com", b"abc", &mut upgrade).unwrap();
         assert_eq!(
             &upgrade[..len],
-            b"GET /ts2021 HTTP/1.1\r\nHost: control.example.com\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: abc\r\n\r\n"
+            b"POST /ts2021 HTTP/1.1\r\nHost: control.example.com\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: abc\r\n\r\n"
         );
         assert_eq!(
             build_upgrade_request("control.example.com", b"abc", &mut upgrade[..8]),
@@ -2391,7 +2391,7 @@ mod tests {
         .unwrap();
         let _ = handshake;
         assert!(request_len > 100);
-        assert!(scratch[..request_len].starts_with(b"GET /ts2021 HTTP/1.1\r\n"));
+        assert!(scratch[..request_len].starts_with(b"POST /ts2021 HTTP/1.1\r\n"));
 
         let mut upgrade = b"HTTP/1.1 101 Switching Protocols\r\n\r\n".to_vec();
         upgrade.extend_from_slice(&[0; 51]);
